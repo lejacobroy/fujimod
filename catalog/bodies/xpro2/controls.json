@@ -43,6 +43,20 @@
       120
     ]
   },
+  "boot": {
+    "service": {
+      "usb": true,
+      "hold": [
+        {
+          "id": "selector.up"
+        },
+        {
+          "id": "shutter_button",
+          "stage": "full"
+        }
+      ]
+    }
+  },
   "controls": {
     "ae_lock_button": {
       "name": "AE-L (exposure lock) button",
@@ -448,7 +462,13 @@
       "default_function": "Navigate menus; up is DRIVE, left is film simulation (Fn4), right is white balance (Fn5), and down is AF mode (Fn6).",
       "mechanical": false,
       "behavior": {
-        "kind": "button"
+        "kind": "pad",
+        "directions": {
+          "up": null,
+          "down": null,
+          "left": null,
+          "right": null
+        }
       }
     },
     "sensitivity_dial": {

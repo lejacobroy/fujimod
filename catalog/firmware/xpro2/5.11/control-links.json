@@ -1,0 +1,46 @@
+{
+  "$schema": "https://fujimod.com/schemas/control-links.schema.json",
+  "schema": 1,
+  "id": "xpro2-511-control-links",
+  "firmware_id": "xpro2-511",
+  "inputs": [
+    {
+      "id": "row-4",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_button"
+      },
+      "electrical": {
+        "kind": "gpio",
+        "connection_id": "controls-gpio-0-0",
+        "expected_level": false,
+        "scanner": {
+          "kind": "combined",
+          "source": 0,
+          "lower": 1,
+          "upper": 20
+        }
+      },
+      "basis": "A kind_4 scanner row on source 0 reads the combined contact on GPIO 0-0, as on the X-T20 2.11 (rows 3 and 4 there have the same sources and operands); the pin reads high in the declared power-on GPIO words, so it is active low. The shutter button's S1 and S2 stages own the half- and full-press rows."
+    },
+    {
+      "id": "row-5",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_button"
+      },
+      "electrical": {
+        "kind": "gpio",
+        "connection_id": "controls-gpio-0-1",
+        "expected_level": false,
+        "scanner": {
+          "kind": "combined",
+          "source": 1,
+          "lower": 1,
+          "upper": 21
+        }
+      },
+      "basis": "A kind_4 scanner row on source 1 reads the combined contact on GPIO 0-1, as on the X-T20 2.11 (rows 3 and 4 there have the same sources and operands); the pin reads high in the declared power-on GPIO words, so it is active low. The shutter button's S1 and S2 stages own the half- and full-press rows."
+    }
+  ]
+}

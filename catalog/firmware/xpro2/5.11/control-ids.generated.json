@@ -1790,7 +1790,8 @@
       "event": 23,
       "debug_key": "MF_AF_A",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "focus_mode_selector"
       },
       "scanner": {
         "index": 10,
@@ -1809,7 +1810,8 @@
       "event": 24,
       "debug_key": "MF_AF_C",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "focus_mode_selector"
       },
       "scanner": {
         "index": 11,
@@ -1828,7 +1830,8 @@
       "event": 25,
       "debug_key": "MF_AF_M",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "focus_mode_selector"
       },
       "scanner": {
         "index": 12,
@@ -1999,7 +2002,8 @@
       "event": 59,
       "debug_key": "8DIR_PUSH",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "focus_stick"
       },
       "scanner": {
         "index": 21,
@@ -2384,7 +2388,8 @@
       "event": 12351,
       "debug_key": "E-D-3.0",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 34,
@@ -2477,7 +2482,8 @@
       "event": 12348,
       "debug_key": "E-D-2.0",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 37,
@@ -2570,7 +2576,8 @@
       "event": 12345,
       "debug_key": "E-D-1.0",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 40,
@@ -2663,7 +2670,8 @@
       "event": 12342,
       "debug_key": "E-D=0",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 43,
@@ -2756,7 +2764,8 @@
       "event": 12339,
       "debug_key": "E-D+1.0",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 46,
@@ -2849,7 +2858,8 @@
       "event": 12336,
       "debug_key": "E-D+2.0",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 49,
@@ -2942,7 +2952,8 @@
       "event": 12333,
       "debug_key": "E-D+3.0",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 52,
@@ -2973,7 +2984,8 @@
       "event": 12352,
       "debug_key": "E-D=C",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "exposure_compensation_dial"
       },
       "scanner": {
         "index": 53,
@@ -3964,6 +3976,523 @@
       "target": {
         "kind": "control",
         "control_id": "shutter_button"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-36",
+      "event": 36,
+      "debug_key": "CMD_LEFT",
+      "target": {
+        "kind": "control",
+        "control_id": "rear_command_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-37",
+      "event": 37,
+      "debug_key": "CMD_RIGHT",
+      "target": {
+        "kind": "control",
+        "control_id": "rear_command_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-51",
+      "event": 51,
+      "debug_key": "8DIR_U",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.up"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-53",
+      "event": 53,
+      "debug_key": "8DIR_R",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.right"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-55",
+      "event": 55,
+      "debug_key": "8DIR_D",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.down"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-57",
+      "event": 57,
+      "debug_key": "8DIR_L",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.left"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-60",
+      "event": 60,
+      "debug_key": "CMD2_L",
+      "target": {
+        "kind": "control",
+        "control_id": "front_command_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-61",
+      "event": 61,
+      "debug_key": "CMD2_R",
+      "target": {
+        "kind": "control",
+        "control_id": "front_command_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12315",
+      "event": 12315,
+      "debug_key": "S-A",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12316",
+      "event": 12316,
+      "debug_key": "S-1/8000",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12317",
+      "event": 12317,
+      "debug_key": "S-1/4000",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12318",
+      "event": 12318,
+      "debug_key": "S-1/2000",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12319",
+      "event": 12319,
+      "debug_key": "S-1/1000",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12320",
+      "event": 12320,
+      "debug_key": "S-1/500",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12321",
+      "event": 12321,
+      "debug_key": "S-1/250",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12323",
+      "event": 12323,
+      "debug_key": "S-1/125",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12324",
+      "event": 12324,
+      "debug_key": "S-1/60",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12325",
+      "event": 12325,
+      "debug_key": "S-1/30",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12326",
+      "event": 12326,
+      "debug_key": "S-1/15",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12327",
+      "event": 12327,
+      "debug_key": "S-1/8",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12328",
+      "event": 12328,
+      "debug_key": "S-1/4",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12329",
+      "event": 12329,
+      "debug_key": "S-1/2",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12330",
+      "event": 12330,
+      "debug_key": "S-1/1",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12331",
+      "event": 12331,
+      "debug_key": "S-T",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-12332",
+      "event": 12332,
+      "debug_key": "S-B",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20503",
+      "event": 20503,
+      "debug_key": "ISO_A",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20504",
+      "event": 20504,
+      "debug_key": "ISO_L",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20505",
+      "event": 20505,
+      "debug_key": "I200",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20506",
+      "event": 20506,
+      "debug_key": "I200_1_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20507",
+      "event": 20507,
+      "debug_key": "I200_2_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20508",
+      "event": 20508,
+      "debug_key": "I400",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20509",
+      "event": 20509,
+      "debug_key": "I400_1_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20510",
+      "event": 20510,
+      "debug_key": "I400_2_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20511",
+      "event": 20511,
+      "debug_key": "I800",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20512",
+      "event": 20512,
+      "debug_key": "I800_1_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20513",
+      "event": 20513,
+      "debug_key": "I800_2_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20514",
+      "event": 20514,
+      "debug_key": "I1600",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20515",
+      "event": 20515,
+      "debug_key": "I1600_1_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20516",
+      "event": 20516,
+      "debug_key": "I1600_2_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20517",
+      "event": 20517,
+      "debug_key": "I3200",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20518",
+      "event": 20518,
+      "debug_key": "I3200_1_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20519",
+      "event": 20519,
+      "debug_key": "I3200_2_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20520",
+      "event": 20520,
+      "debug_key": "I6400",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20521",
+      "event": 20521,
+      "debug_key": "I6400_1_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20522",
+      "event": 20522,
+      "debug_key": "I6400_2_3",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20523",
+      "event": 20523,
+      "debug_key": "I12800",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-20524",
+      "event": 20524,
+      "debug_key": "ISO_H1",
+      "target": {
+        "kind": "control",
+        "control_id": "sensitivity_dial"
       },
       "scanner": null,
       "electrical": null

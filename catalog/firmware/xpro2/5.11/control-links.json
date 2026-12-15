@@ -41,6 +41,359 @@
         }
       },
       "basis": "A kind_4 scanner row on source 1 reads the combined contact on GPIO 0-1, as on the X-T20 2.11 (rows 3 and 4 there have the same sources and operands); the pin reads high in the declared power-on GPIO words, so it is active low. The shutter button's S1 and S2 stages own the half- and full-press rows."
+    },
+    {
+      "id": "row-10",
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-10-9-10-10",
+        "expected_levels": [
+          true,
+          false
+        ],
+        "callback": 11823796
+      },
+      "basis": "The kind_5 row's callback compares GPIO bank 10 pins 9 and 10, the focus mode selector's contacts, against this position's pattern: 0xb48118 stores the two pin levels at 0xe87ab4 and 0xe87ab5, and the callback requires bytes 1 and 0. The X-T20 2.11 rows 71 to 73 read the same pins with the same patterns."
+    },
+    {
+      "id": "row-11",
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-10-9-10-10",
+        "expected_levels": [
+          true,
+          true
+        ],
+        "callback": 11823652
+      },
+      "basis": "The kind_5 row's callback compares GPIO bank 10 pins 9 and 10, the focus mode selector's contacts, against this position's pattern: 0xb48118 stores the two pin levels at 0xe87ab4 and 0xe87ab5, and the callback requires bytes 1 and 1. The X-T20 2.11 rows 71 to 73 read the same pins with the same patterns."
+    },
+    {
+      "id": "row-12",
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-10-9-10-10",
+        "expected_levels": [
+          false,
+          true
+        ],
+        "callback": 11823724
+      },
+      "basis": "The kind_5 row's callback compares GPIO bank 10 pins 9 and 10, the focus mode selector's contacts, against this position's pattern: 0xb48118 stores the two pin levels at 0xe87ab4 and 0xe87ab5, and the callback requires bytes 0 and 1. The X-T20 2.11 rows 71 to 73 read the same pins with the same patterns."
+    },
+    {
+      "id": "row-54",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14022,
+            "upper": 14020
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 89 is band 2."
+    },
+    {
+      "id": "row-55",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14026,
+            "upper": 14024
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 90 is band 3."
+    },
+    {
+      "id": "row-56",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14030,
+            "upper": 14028
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 91 is band 4."
+    },
+    {
+      "id": "row-57",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14034,
+            "upper": 14032
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 92 is band 5."
+    },
+    {
+      "id": "row-58",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14038,
+            "upper": 14036
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 93 is band 6."
+    },
+    {
+      "id": "row-59",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14042,
+            "upper": 14040
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 94 is band 7."
+    },
+    {
+      "id": "row-60",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14046,
+            "upper": 14044
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 96 is band 8."
+    },
+    {
+      "id": "row-61",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14050,
+            "upper": 14048
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 97 is band 9."
+    },
+    {
+      "id": "row-62",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14054,
+            "upper": 14052
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 98 is band 10."
+    },
+    {
+      "id": "row-63",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14058,
+            "upper": 14056
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 99 is band 11."
+    },
+    {
+      "id": "row-64",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14062,
+            "upper": 14060
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 100 is band 12."
+    },
+    {
+      "id": "row-65",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14066,
+            "upper": 14064
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 101 is band 13."
+    },
+    {
+      "id": "row-66",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14070,
+            "upper": 14068
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 102 is band 14."
+    },
+    {
+      "id": "row-67",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14074,
+            "upper": 14072
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 103 is band 15."
+    },
+    {
+      "id": "row-68",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14078,
+            "upper": 14076
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 104 is band 16."
+    },
+    {
+      "id": "row-69",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14082,
+            "upper": 14080
+          },
+          {
+            "kind": "configuration_u16",
+            "lower": 14086,
+            "upper": 14084
+          },
+          {
+            "kind": "configuration_u16",
+            "lower": 14090,
+            "upper": 14088
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 105 is bands 17, 18, 19."
+    },
+    {
+      "id": "row-70",
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-6",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14018,
+            "upper": 14016
+          },
+          {
+            "kind": "configuration_u16",
+            "lower": 14094,
+            "upper": 14092
+          },
+          {
+            "kind": "configuration_u16",
+            "lower": 14098,
+            "upper": 14096
+          },
+          {
+            "kind": "configuration_u16",
+            "lower": 14102,
+            "upper": 14100
+          }
+        ],
+        "callback": 11823940,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb46b44 compares the shutter speed dial's position index at 0xe29a8c with the row's physical key through table 0xd91838. 0xb48140 reads ADC channel 6 and takes the first of 22 bands whose configuration u16 bounds (lower at 0x36c2 + 4n, upper at 0x36c0 + 4n) hold the sample; band n+1 is the index. Physical key 88 is bands 1, 20, 21, 22."
     }
   ]
 }

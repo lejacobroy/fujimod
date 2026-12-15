@@ -338,6 +338,9 @@
       "location": "front",
       "manual_page": 64,
       "short_name": "FOCUS",
+      "connection_ids": [
+        "controls-contacts-10-9-10-10"
+      ],
       "assignable": false,
       "pushable": false,
       "positions": [
@@ -427,7 +430,8 @@
       "manual_page": 5,
       "short_name": "FRONT DIAL",
       "connection_ids": [
-        "controls-gpio-2-2"
+        "controls-gpio-2-2",
+        "controls-encoder-front"
       ],
       "assignable": true,
       "pushable": true,
@@ -595,7 +599,8 @@
       "manual_page": 6,
       "short_name": "REAR DIAL",
       "connection_ids": [
-        "controls-gpio-0-13"
+        "controls-gpio-0-13",
+        "controls-encoder-rear"
       ],
       "assignable": true,
       "pushable": true,
@@ -978,6 +983,9 @@
       "location": "top",
       "manual_page": 4,
       "short_name": "SPEED",
+      "connection_ids": [
+        "controls-adc-6"
+      ],
       "assignable": false,
       "pushable": false,
       "positions": [

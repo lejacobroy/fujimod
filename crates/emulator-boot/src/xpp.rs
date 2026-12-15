@@ -1247,7 +1247,13 @@ fn nodes(
     let mut out = Vec::new();
     let mut node = |name: String, model: Value| out.push(json!({ "name": name, "model": model }));
 
+    // A declared DMA endpoint (`capture`) brings its own model of the bank page
+    // with the flash PL330, so the idle bank at that base is not also mapped.
+    let endpoint = reset.capture.as_ref().map(|capture| capture.base);
     for (n, (base, channels)) in maps.input_capture_banks.iter().enumerate() {
+        if Some(*base) == endpoint {
+            continue;
+        }
         node(
             format!("capture{n}"),
             json!({ "kind": "input-capture", "base": base, "channels": channels }),
@@ -2131,6 +2137,36 @@ mod tests {
                 "{configuration}"
             );
         }
+    }
+
+    #[test]
+    fn the_declared_capture_endpoint_takes_the_x_pro2_bank_page() {
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let devices = assemble(
+            &resolved,
+            &Inputs {
+                starts: &starts(),
+                sub_cpu_registers: &[],
+                assets: &BTreeMap::new(),
+                sensor_image: None,
+            },
+        )
+        .unwrap()
+        .devices;
+        // The PL330's channel-2 endpoint models the page, so the idle bank at
+        // the same base is not mapped beside it.
+        assert!(
+            devices["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node["model"]["kind"] != "input-capture"),
+            "the idle bank overlaps the declared endpoint"
+        );
+        assert_eq!(
+            node(&devices, "flash")["capture"],
+            json!({"base": 0xfff2_f000_u64, "channel": 2, "irq": 90, "completion_ticks": 145})
+        );
     }
 
     #[test]

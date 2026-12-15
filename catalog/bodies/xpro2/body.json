@@ -35,6 +35,14 @@
           600
         ]
       },
+      "capture": {
+        "base": 4294111232,
+        "channel": 2,
+        "irq": 90,
+        "completion_ticks": 145,
+        "timing": "145 guest ticks between an admitted request and its answer is the first declared delay that kept the acquisition worker submitting. It is a test value, not measured hardware latency.",
+        "basis": "Input-capture bank the X-Pro2 5.11 acquisition worker submits through. The worker at guest 0x00bcadac stores two words to the channel-2 transmit register 0xfff2f044 through the PL330, polls the status word at 0xfff2f04c and clears bits 0 and 16 by writing them back. With the bank absent a strict boot refuses 0xfff2f04c; with a bank that admits the transfer and never answers, the worker submits once, its callback at guest 0x00bcabbc never runs and progress stops; with the answer delivered it submitted 32 times in the same window. The page and the channel come from the addresses the guest itself uses; the 0xa0 bank control word and the other channels stay unread, so no claim is made about them."
+      },
       "flash_aperture": {
         "basis": "The stock X-Pro2 update supplies the inverted NOR contents at DAT offset 0x25c. The application profile starts with the update contents and no captured settings or calibration.",
         "contents": "registered-update",

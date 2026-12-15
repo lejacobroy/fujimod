@@ -620,6 +620,16 @@
       ]
     },
     {
+      "id": "controls-adc-6",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 6
+        }
+      ]
+    },
+    {
       "id": "controls-adc-7",
       "kind": "control",
       "signals": [
@@ -722,6 +732,60 @@
           "port": 2,
           "pin": 4,
           "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-contacts-10-9-10-10",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 10,
+          "pin": 9,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 10,
+          "pin": 10,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "controls-encoder-front",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 4,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 5,
+          "active_level": true
+        }
+      ]
+    },
+    {
+      "id": "controls-encoder-rear",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 2,
+          "active_level": true
+        },
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 3,
+          "active_level": true
         }
       ]
     }

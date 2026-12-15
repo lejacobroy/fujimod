@@ -34,7 +34,7 @@
 //! A sensor readout unit may be declared at one of the channel offsets
 //! +0x80/+0xc0/+0x180 (X-T20 2.11: unit 2 at +0xc0, section 5 driver
 //! 0xc34fcc/0xc35460, interrupt 98, handler 0xc32520). For a still the
-//! firmware programs +0x04..+0x14 (line count +0x08, destination +0x0c,
+//! firmware programs +0x04..+0x14 (line count in the low half of +0x08, destination +0x0c,
 //! line stride +0x10), the interrupt enable +0x1c bit 0 and starts it with
 //! bit 0 of +0x00. The unit finishes after the declared ticks: status +0x20
 //! bit 0 sets (write 1 to clear) and, when enabled, the level interrupt is
@@ -88,6 +88,10 @@ const READOUT_ENABLE: u64 = 0x1c;
 const READOUT_STATUS: u64 = 0x20;
 const READOUT_DONE: u32 = 1;
 const READOUT_LINES: u64 = 0x08;
+/// The line count is the low half of +0x08: an X-T20 2.11 still writes 0xfe8
+/// (4072 lines), an X-Pro2 5.11 start-up read-out 0x9402f3, whose upper half
+/// (0x94) is not modeled.
+const READOUT_LINE_COUNT: u32 = 0xffff;
 const READOUT_DESTINATION: u64 = 0x0c;
 const READOUT_STRIDE: u64 = 0x10;
 
@@ -263,7 +267,7 @@ impl Control {
             let geometry = ReadoutGeometry {
                 destination: word(READOUT_DESTINATION),
                 stride: word(READOUT_STRIDE),
-                lines: word(READOUT_LINES),
+                lines: word(READOUT_LINES) & u64::from(READOUT_LINE_COUNT),
             };
             *port.lock().unwrap() = geometry;
         }
@@ -334,7 +338,7 @@ impl Control {
     }
     /// Lines of the declared sensor frame into the programmed buffer.
     fn write_frame(&self, cx: &mut Cx<'_>, r: Readout, tile_phase: (u64, u64)) {
-        let lines = u64::from(self.word(r.offset + READOUT_LINES));
+        let lines = u64::from(self.word(r.offset + READOUT_LINES) & READOUT_LINE_COUNT);
         let stride = u64::from(self.word(r.offset + READOUT_STRIDE));
         let destination = u64::from(self.word(r.offset + READOUT_DESTINATION));
         if !(6..=8192).contains(&lines) || !(12..=0x8000).contains(&stride) || stride & 1 != 0 {
@@ -924,6 +928,10 @@ mod tests {
         assert!(!port.lock().unwrap().contains(0x1020, 32));
         control.restore(&saved).unwrap();
         assert!(port.lock().unwrap().contains(0x1020, 32));
+        // Only the low half of +0x08 counts lines: 0x940002 is two lines.
+        write(&mut control, &mut host, address + READOUT_LINES, 0x94_0002);
+        assert!(port.lock().unwrap().contains(0x1020, 32));
+        assert!(!port.lock().unwrap().contains(0x1040, 32));
     }
 
     #[test]

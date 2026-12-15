@@ -154,5 +154,7 @@
     "size": 53543304,
     "sha256": "8c1bb369839e234c532aecd987edf505ddc7929cb88afaa3466233499a581e7d"
   },
-  "assets": []
+  "assets": [
+    "xt20-211-statistics-window"
+  ]
 }

@@ -192,7 +192,7 @@
         "section_table": true
       },
       "sub_cpu": {
-        "basis": "The X-Pro2 research profiles in FujiMod PR #429 model the sub-CPU on serial port 2 and supply normal power-on code 0x10. Other registers use the model's default values.",
+        "basis": "The X-Pro2 research profiles in FujiMod PR #429 model the sub-CPU on serial port 2 and supply normal power-on code 0x10. X-Pro2 5.11 addresses the sub-CPU through the same 35-row register table as X-T20 2.11 (0xd7fc58, byte-identical to the X-T20's 0xed6a0c): row 5 is the power-on cause 0x60, rows 9..13 the calendar registers 0x41..0x45 and rows 0xf..0x1e registers 0x50..0x5f. The settings-header reader 0xb9a958 (the X-T20's 0xcdd70c, instruction for instruction) takes the 16-byte header from the loader handoff copy (+0x148) while the flag at 0xe322a0 holds its initial 1, clears it, and otherwise reads rows 0xf..0x1e (table 0xe03fe4, as the X-T20's 0xf55bfc) through 0xb2dae0, so a selected user profile places its header at registers 0x50..0x5f (profile_header) as on the X-T20. Other registers use the model's default values.",
         "port": 4294090752,
         "registers": [
           {
@@ -200,7 +200,15 @@
             "register": 96,
             "value": 16
           }
-        ]
+        ],
+        "profile_header": 80,
+        "clock": {
+          "basis": "Borrowed from the X-T20 2.11 body, not measured on an X-Pro2; the X-Pro2 register table places the calendar at the same registers 0x41..0x45 (rows 9..13). X-T20 basis: Declared input. The sub-CPU keeps the calendar as seconds since 2000-01-01 00:00 in registers 0x41..0x44 (register-table rows 9..12 of 0xed6a0c), least significant byte first: 0xc70058 reads the four bytes until the low byte reads the same twice, and 0xc75800 converts the count (0xce7230). 0xc700c0 sets the clock: it writes 0 to register 0x45 (row 13), the four bytes, 1 to 0x45 and 0 to 0x46. No code reads 0x45, so it is taken as the run/hold control. The count is not measured on the camera; 846555480 is 2026-10-29 02:18, the local time of the s1 reference capture. Device time runs at 48 MHz.",
+          "first": 65,
+          "hold": 69,
+          "seconds": 846555480,
+          "ticks_per_second": 48000000
+        }
       },
       "usb_cable": {
         "basis": "X-Pro2 5.11 VBUS check at 0x013fe1b8 passes 0x1000e to the GPIO reader at 0x00b0c294. The reader selects bank 1, bit 14, and the USB task at 0x01404964 treats 1 as connected. The initial GPIO level is low. The declared high-speed link uses the X-Pro2 research profile's USB controller speed 0.",

@@ -2042,7 +2042,7 @@ mod tests {
             &Inputs {
                 starts: &starts(),
                 sub_cpu_registers: &[],
-                assets: &BTreeMap::new(),
+                assets: &assets(),
                 sensor_image: None,
             },
         )
@@ -2147,7 +2147,7 @@ mod tests {
             &Inputs {
                 starts: &starts(),
                 sub_cpu_registers: &[],
-                assets: &BTreeMap::new(),
+                assets: &assets(),
                 sensor_image: None,
             },
         )

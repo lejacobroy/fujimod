@@ -512,7 +512,7 @@
         "section_table": true
       },
       "shutter": {
-        "basis": "Borrowed from the X-T20 2.11 body, not measured on an X-Pro2. X-T20 basis: Shutter of X-T20 2.11. imgdc (section 6 0x17d3800..0x17d4600) arms one sensor's external interrupt source through 0xd09c3c (source 32 from 0x17d3b50 with line 3 inverted, 0xfff0a008 <- 0x8000b; source 31 from 0x17d3b98 with line 3 not inverted, <- 0x80003; rows 0xf67188 and resources 0x55/0x56 give GIC 154, which the distributor configures edge triggered: ICFGR 0xffff1c24 <- 0xa80000), drives the motor (0x17fbc54(1, ..): bank 1 +0x0c <- 0x30001 then 0xc0000, pin 0 in mode 1, pin 1 in mode 0) and waits up to 100 ms for the interrupt, then brakes (0x17fbc54(2, 0)). The sensors are the sources' inputs in table 0xf67220: 31 = bank 0 bit 3, 32 = bank 10 bit 2. At the end of a sequence 0x17c46ec wants both high (and source 33, bank 15 bit 1, low); otherwise imgdc reports an error that re-initializes REC (flags 0x11d0843/0x11d0844, both 0 in the s1 capture). The power-on GPIO words hold 31 low and 32 high, and the boot runs a wait on 32, then one on 31. The positions (31, 32) = (0, 1), (0, 0), (1, 1) and the 30 ms step are inferred from those checks (xpro-lab ShutterMotor), not measured; the 1 ms sampling of the motor modes is a model choice. Each step asserts line 3 for one sampling period (a model choice): when sensor 31 is already high at the start of a drive, the shot's drive 0x17e6b20 arms source 44 instead (interrupt row 0x61: line 3, resource type 1, which configures GIC 154 level sensitive), whose handler 0x17f0f10 then polls sensor 31; an instantaneous edge is never pending there, and the drive's 100 ms timeout makes imgdc re-initialize REC and, on the next sequence, show TURN OFF THE CAMERA AND TURN ON AGAIN.",
+        "basis": "X-Pro2 5.11 positions, inferred from its code, not measured; wiring, step and poll times are borrowed from the X-T20 2.11 body. The X-Pro2 shutter code is the X-T2 4.41 code with other data addresses: its result check 0x16a63d8 and sensor check 0x1697038 match the X-T2's 0x1847c5c and 0x183657c instruction for instruction, the motor drive 0x16cbc88 matches the X-T2's 0x1871910, and the REC start arms sensor 31 (0x16a6de4: 0xbc8128(0x1f, 0x16a6d18), X-T2 0x1848678) and then sensor 32 (0x16a6938: 0xbc8128(0x20, 0x16a6834)). The GPIO source table 0xe15978 gives the X-T20 and X-T2 sensors: 31 = bank 0 bit 3, 32 = bank 10 bit 2, and no source 33. Like the X-T2's, the result check reports a shutter error when either sensor reads high (raw levels, 0xbc87cc), so both must end low: from the power-on levels (31 low, 32 high) the first step raises 31 and the second lowers both. With the X-T20's positions the first picture is written and the camera then shows TURN OFF THE CAMERA AND TURN ON AGAIN. X-T2 basis: X-T2 4.41 positions, inferred from its code, not measured; wiring, step and poll times are borrowed from xt20-discovery. The X-T2 GPIO source table 0xf90a18 gives the X-T20 sensors: 31 = bank 0 bit 3, 32 = bank 10 bit 2, and no source 33; the motor is logical pins 0x1a/0x1b = bank 1 pins 0 and 1, driven by 0x1871910 (X-T20 0x17fbc54). The REC start arms sensor 31 (0x1848678: 0xd16c44(0x1f, 0x18485ac)), drives and brakes, then arms sensor 32 (0x1848184: 0xd16c44(0x20, 0x18480c8)), drives and brakes. Its result check 0x1847c5c (X-T20 twin 0x17d3850, which wants both high) reports a shutter error when either sensor reads high (raw levels, 0xd172e8), so both must end low: from the power-on levels (31 low, 32 high) the first step raises 31 and the second lowers both. With the X-T20's positions the X-T2 posts ERR_FOCAL_PLANE_SHUTTER_ERROR (0x9031: 0x184adf8 -> 0x1847b80 -> 0x1642778), which leads through mode request 1 (0x14636c4 -> 0x15279b4), UI_EVT_MODECHG and UI_EXE_REC_DEINIT to the end of REC live view. X-T20 basis: Shutter of X-T20 2.11. imgdc (section 6 0x17d3800..0x17d4600) arms one sensor's external interrupt source through 0xd09c3c (source 32 from 0x17d3b50 with line 3 inverted, 0xfff0a008 <- 0x8000b; source 31 from 0x17d3b98 with line 3 not inverted, <- 0x80003; rows 0xf67188 and resources 0x55/0x56 give GIC 154, which the distributor configures edge triggered: ICFGR 0xffff1c24 <- 0xa80000), drives the motor (0x17fbc54(1, ..): bank 1 +0x0c <- 0x30001 then 0xc0000, pin 0 in mode 1, pin 1 in mode 0) and waits up to 100 ms for the interrupt, then brakes (0x17fbc54(2, 0)). The sensors are the sources' inputs in table 0xf67220: 31 = bank 0 bit 3, 32 = bank 10 bit 2. At the end of a sequence 0x17c46ec wants both high (and source 33, bank 15 bit 1, low); otherwise imgdc reports an error that re-initializes REC (flags 0x11d0843/0x11d0844, both 0 in the s1 capture). The power-on GPIO words hold 31 low and 32 high, and the boot runs a wait on 32, then one on 31. The positions (31, 32) = (0, 1), (0, 0), (1, 1) and the 30 ms step are inferred from those checks (xpro-lab ShutterMotor), not measured; the 1 ms sampling of the motor modes is a model choice. Each step asserts line 3 for one sampling period (a model choice): when sensor 31 is already high at the start of a drive, the shot's drive 0x17e6b20 arms source 44 instead (interrupt row 0x61: line 3, resource type 1, which configures GIC 154 level sensitive), whose handler 0x17f0f10 then polls sensor 31; an instantaneous edge is never pending there, and the drive's 100 ms timeout makes imgdc re-initialize REC and, on the next sequence, show TURN OFF THE CAMERA AND TURN ON AGAIN.",
         "line": 3,
         "mode": [
           1,
@@ -529,12 +529,12 @@
             true
           ],
           [
-            false,
-            false
-          ],
-          [
             true,
             true
+          ],
+          [
+            false,
+            false
           ]
         ],
         "sensors": [
@@ -712,6 +712,18 @@
       ]
     },
     {
+      "id": "controls-gpio-1-8",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 1,
+          "pin": 8,
+          "active_level": false
+        }
+      ]
+    },
+    {
       "id": "controls-gpio-2-2",
       "kind": "control",
       "signals": [
@@ -730,6 +742,30 @@
         {
           "kind": "gpio",
           "port": 2,
+          "pin": 4,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-gpio-7-3",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 7,
+          "pin": 3,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "controls-gpio-7-4",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 7,
           "pin": 4,
           "active_level": false
         }

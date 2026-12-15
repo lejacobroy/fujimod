@@ -1717,7 +1717,8 @@
       "event": 39,
       "debug_key": "AE",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "metering_button"
       },
       "scanner": {
         "index": 7,
@@ -1729,7 +1730,14 @@
           "upper": 0
         }
       },
-      "electrical": null
+      "electrical": {
+        "kind": "gpio",
+        "connection_id": "controls-gpio-1-8",
+        "expected_level": false,
+        "scanner": {
+          "kind": "direct"
+        }
+      }
     },
     {
       "id": "row-8",
@@ -3808,7 +3816,8 @@
       "event": 33,
       "debug_key": "EVF_OVF",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "viewfinder_selector"
       },
       "scanner": {
         "index": 95,
@@ -3820,14 +3829,22 @@
           "upper": 0
         }
       },
-      "electrical": null
+      "electrical": {
+        "kind": "gpio",
+        "connection_id": "controls-gpio-7-4",
+        "expected_level": false,
+        "scanner": {
+          "kind": "direct"
+        }
+      }
     },
     {
       "id": "row-96",
       "event": 8257,
       "debug_key": "ND",
       "target": {
-        "kind": "unclaimed"
+        "kind": "control",
+        "control_id": "viewfinder_selector"
       },
       "scanner": {
         "index": 96,
@@ -3839,7 +3856,14 @@
           "upper": 0
         }
       },
-      "electrical": null
+      "electrical": {
+        "kind": "gpio",
+        "connection_id": "controls-gpio-7-3",
+        "expected_level": false,
+        "scanner": {
+          "kind": "direct"
+        }
+      }
     },
     {
       "id": "row-97",

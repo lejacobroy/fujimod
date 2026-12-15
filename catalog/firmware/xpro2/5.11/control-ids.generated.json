@@ -1790,8 +1790,7 @@
       "event": 23,
       "debug_key": "MF_AF_A",
       "target": {
-        "kind": "control",
-        "control_id": "focus_mode_selector"
+        "kind": "unclaimed"
       },
       "scanner": {
         "index": 10,
@@ -1810,8 +1809,7 @@
       "event": 24,
       "debug_key": "MF_AF_C",
       "target": {
-        "kind": "control",
-        "control_id": "focus_mode_selector"
+        "kind": "unclaimed"
       },
       "scanner": {
         "index": 11,
@@ -1830,8 +1828,7 @@
       "event": 25,
       "debug_key": "MF_AF_M",
       "target": {
-        "kind": "control",
-        "control_id": "focus_mode_selector"
+        "kind": "unclaimed"
       },
       "scanner": {
         "index": 12,
@@ -3976,6 +3973,39 @@
       "target": {
         "kind": "control",
         "control_id": "shutter_button"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-23",
+      "event": 23,
+      "debug_key": "MF_AF_A",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_mode_selector"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-24",
+      "event": 24,
+      "debug_key": "MF_AF_C",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_mode_selector"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-25",
+      "event": 25,
+      "debug_key": "MF_AF_M",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_mode_selector"
       },
       "scanner": null,
       "electrical": null

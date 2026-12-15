@@ -755,6 +755,44 @@ fn named(
         .collect()
 }
 
+/// Write `header` at the settings profile's loader offset in the start's
+/// loader handoff image. Returns false when the profile names no offset.
+fn place_handoff_header(
+    resolved: &ResolvedConfiguration,
+    images: &mut [(u64, Vec<u8>)],
+    header: &[u8],
+) -> Result<bool, String> {
+    let profile = resolved
+        .reference
+        .settings
+        .as_ref()
+        .and_then(|layout| layout.profile.as_ref())
+        .ok_or("firmware has no user profile")?;
+    let Some(offset) = profile.loader_offset else {
+        return Ok(false);
+    };
+    let address = resolved
+        .reference
+        .application_startup
+        .as_ref()
+        .ok_or("camera settings need a catalog startup record")?
+        .loader_handoff
+        .address;
+    let (_, handoff) = images
+        .iter_mut()
+        .find(|(base, _)| *base == address)
+        .ok_or("camera settings need the loader handoff image")?;
+    let offset = usize::try_from(offset).map_err(|_| "profile header offset is too large")?;
+    let end = offset
+        .checked_add(header.len())
+        .ok_or("profile header extent overflow")?;
+    handoff
+        .get_mut(offset..end)
+        .ok_or("profile header is outside the loader handoff")?
+        .copy_from_slice(header);
+    Ok(true)
+}
+
 /// A loader can pass the profile to the kernel in its handoff, while the
 /// camera also reads the same bytes back from its sub-CPU or power controller.
 fn install_profile_header(
@@ -767,11 +805,18 @@ fn install_profile_header(
         Plan::Xpp {
             sub_cpu_registers, ..
         } => {
+            let handoff = place_handoff_header(resolved, images, header)?;
             let first = resolved
                 .hardware_inputs()
                 .and_then(|inputs| inputs.sub_cpu.as_ref())
-                .and_then(|peer| peer.profile_header)
-                .ok_or("camera settings need a sub-CPU profile header location")?;
+                .and_then(|peer| peer.profile_header);
+            let Some(first) = first else {
+                return if handoff {
+                    Ok(Vec::new())
+                } else {
+                    Err("camera settings need a sub-CPU profile header location".into())
+                };
+            };
             if header.len() != 16 || first > 128 - 16 {
                 return Err("profile header does not fit the sub-CPU register file".into());
             }
@@ -779,36 +824,15 @@ fn install_profile_header(
             Ok(Vec::new())
         }
         Plan::Xp4 { .. } => {
+            if !place_handoff_header(resolved, images, header)? {
+                return Err("profile has no loader offset".into());
+            }
             let profile = resolved
                 .reference
                 .settings
                 .as_ref()
                 .and_then(|layout| layout.profile.as_ref())
                 .ok_or("firmware has no user profile")?;
-            let address = resolved
-                .reference
-                .application_startup
-                .as_ref()
-                .ok_or("camera settings need a catalog startup record")?
-                .loader_handoff
-                .address;
-            let (_, handoff) = images
-                .iter_mut()
-                .find(|(base, _)| *base == address)
-                .ok_or("camera settings need the loader handoff image")?;
-            let offset = usize::try_from(
-                profile
-                    .loader_offset
-                    .ok_or("profile has no loader offset")?,
-            )
-            .map_err(|_| "profile header offset is too large")?;
-            let end = offset
-                .checked_add(header.len())
-                .ok_or("profile header extent overflow")?;
-            handoff
-                .get_mut(offset..end)
-                .ok_or("profile header is outside the loader handoff")?
-                .copy_from_slice(header);
             let Some(first) = profile.power_register else {
                 return Ok(Vec::new());
             };
@@ -1563,6 +1587,29 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn an_x_pro2_profile_header_goes_to_the_loader_handoff_and_the_sub_cpu() {
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let startup = resolved.reference.application_startup.as_ref().unwrap();
+        let mut images = [(startup.loader_handoff.address, startup.handoff_block())];
+        let mut plan = Plan::Xpp {
+            registers: Vec::new(),
+            sub_cpu_registers: Vec::new(),
+            assets: BTreeMap::new(),
+        };
+        let header: Vec<u8> = (0..16).collect();
+        let words = install_profile_header(&resolved, &mut plan, &mut images, &header).unwrap();
+        assert!(words.is_empty());
+        assert_eq!(images[0].1[328..344], header);
+        let Plan::Xpp {
+            sub_cpu_registers, ..
+        } = plan
+        else {
+            unreachable!()
+        };
+        assert_eq!(sub_cpu_registers, (80..96).zip(header).collect::<Vec<_>>());
     }
 
     #[test]

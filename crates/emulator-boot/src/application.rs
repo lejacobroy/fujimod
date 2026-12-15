@@ -793,6 +793,58 @@ fn place_handoff_header(
     Ok(true)
 }
 
+/// Write the body's stored records for the attached lens into erased flash.
+/// They belong to a set-up camera, so they are placed with the user profile
+/// only; the asset holds the bytes of each declared region in order.
+fn place_lens_registration(
+    resolved: &ResolvedConfiguration,
+    nor: &mut Vec<u8>,
+) -> Result<(), String> {
+    let Some(registration) = resolved
+        .hardware_inputs()
+        .and_then(|inputs| inputs.lens.as_ref())
+        .and_then(|lens| lens.registration.as_ref())
+    else {
+        return Ok(());
+    };
+    let asset = fujimod_catalog_configuration::bundled_asset(&registration.asset)
+        .ok_or_else(|| format!("lens registration names no asset {}", registration.asset))?;
+    if format!("{:x}", Sha256::digest(asset)) != registration.sha256 {
+        return Err(format!(
+            "lens registration asset {} differs from its declared SHA-256",
+            registration.asset
+        ));
+    }
+    let mut rest = asset;
+    for &(offset, size) in &registration.regions {
+        let start = usize::try_from(offset).map_err(|_| "lens registration offset is too large")?;
+        let size = usize::try_from(size).map_err(|_| "lens registration region is too large")?;
+        let end = start
+            .checked_add(size)
+            .filter(|end| *end as u64 <= crate::firmware_file::MAX_BYTES)
+            .ok_or("lens registration exceeds the supported flash image size")?;
+        if size > rest.len() {
+            return Err("lens registration asset is shorter than its regions".into());
+        }
+        if nor.len() < end {
+            nor.resize(end, 0xff);
+        }
+        let target = &mut nor[start..end];
+        if target.iter().any(|&byte| byte != 0xff) {
+            return Err(format!(
+                "lens registration region at {offset:#x} overlaps written flash"
+            ));
+        }
+        let (bytes, remainder) = rest.split_at(size);
+        target.copy_from_slice(bytes);
+        rest = remainder;
+    }
+    if !rest.is_empty() {
+        return Err("lens registration asset is longer than its regions".into());
+    }
+    Ok(())
+}
+
 /// A loader can pass the profile to the kernel in its handoff, while the
 /// camera also reads the same bytes back from its sub-CPU or power controller.
 fn install_profile_header(
@@ -919,6 +971,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
             )?;
             profile_registers =
                 install_profile_header(resolved, &mut document.board, &mut images, &header)?;
+            place_lens_registration(resolved, nor)?;
             placed
         } else if matches!(document.board, Plan::Xp4 { .. }) {
             crate::journal_settings::place(resolved, nor, &startup.camera_settings)?
@@ -1610,6 +1663,42 @@ mod tests {
             unreachable!()
         };
         assert_eq!(sub_cpu_registers, (80..96).zip(header).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_lens_registration_fills_its_flash_regions_with_the_profile() {
+        for id in ["xt20-211", "xt2-441", "xpro2-511"] {
+            let resolved = ResolvedConfiguration::bundled(id).unwrap();
+            let registration = resolved
+                .hardware_inputs()
+                .and_then(|inputs| inputs.lens.as_ref())
+                .and_then(|lens| lens.registration.as_ref())
+                .unwrap();
+            let asset = fujimod_catalog_configuration::bundled_asset(&registration.asset).unwrap();
+            let mut nor = vec![0; 0x100];
+            place_lens_registration(&resolved, &mut nor).unwrap();
+            let mut rest = asset;
+            for &(offset, size) in &registration.regions {
+                let (offset, size) = (offset as usize, size as usize);
+                let (bytes, remainder) = rest.split_at(size);
+                assert_eq!(
+                    &nor[offset..offset + size],
+                    bytes,
+                    "{id} region {offset:#x}"
+                );
+                rest = remainder;
+            }
+            assert!(rest.is_empty());
+            let first = registration
+                .regions
+                .iter()
+                .map(|region| region.0)
+                .min()
+                .unwrap();
+            assert!(nor[0x100..first as usize].iter().all(|&byte| byte == 0xff));
+            let error = place_lens_registration(&resolved, &mut nor).unwrap_err();
+            assert!(error.contains("overlaps written flash"), "{error}");
+        }
     }
 
     #[test]

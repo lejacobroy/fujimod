@@ -494,12 +494,19 @@
       "location": "rear",
       "manual_page": 50,
       "short_name": "METER",
+      "connection_ids": [
+        "controls-gpio-1-8"
+      ],
       "assignable": true,
       "pushable": true,
       "default_function": "Choose metering; default Fn3 function-button assignment.",
       "mechanical": false,
       "behavior": {
-        "kind": "button"
+        "kind": "button",
+        "press": {
+          "kind": "debug_key",
+          "name": "AE"
+        }
       }
     },
     "movie_record_button": {
@@ -1230,37 +1237,45 @@
       "location": "front",
       "manual_page": 29,
       "short_name": "VIEW",
+      "connection_ids": [
+        "controls-gpio-7-4",
+        "controls-gpio-7-3"
+      ],
       "assignable": false,
       "pushable": true,
       "positions": [
         {
-          "id": "EVF",
-          "label": "EVF"
+          "id": "toward-grip",
+          "label": "toward the grip"
         },
         {
-          "id": "OVF",
-          "label": "OVF"
-        },
-        {
-          "id": "ERF",
-          "label": "ERF"
+          "id": "toward-lens",
+          "label": "toward the lens"
         }
       ],
-      "default_function": "Switch between electronic, optical, and dual optical/electronic rangefinder displays; hold up to choose the OVF zoom ratio.",
+      "default_function": "Pull toward the grip to switch between the electronic (EVF) and optical (OVF) viewfinder; with the OVF displayed, pull toward the lens to turn the dual optical viewfinder/electronic range finder (ERF) display on or off; keep it pulled to choose the OVF zoom ratio.",
       "mechanical": false,
       "behavior": {
         "kind": "lever",
         "positions": [
           {
-            "id": "EVF"
+            "id": "toward-grip",
+            "key": {
+              "kind": "debug_key",
+              "name": "EVF_OVF"
+            },
+            "asserted": true
           },
           {
-            "id": "OVF"
-          },
-          {
-            "id": "ERF"
+            "id": "toward-lens",
+            "key": {
+              "kind": "debug_key",
+              "name": "ND"
+            },
+            "asserted": true
           }
-        ]
+        ],
+        "momentary": true
       }
     }
   }

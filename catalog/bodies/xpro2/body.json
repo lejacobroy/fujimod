@@ -7,14 +7,6 @@
     "board": {
       "block_overrides": [
         {
-          "block_id": "capture0",
-          "device": {
-            "model": "input_capture",
-            "channels": 5,
-            "basis": "X-Pro2 5.11 0xb2a340 polls channel status at +0xc with 0x20-byte channel spacing. 0xb2a3a4 acknowledges status bits 0 and 16 at the same word. 0xb2a2c0 reads and rewrites individual bits of the bank control at +0xa0. This application profile declares the disabled bank with reset-zero status. Active transfers, input timing and capture samples remain unqualified."
-          }
-        },
-        {
           "block_id": "block-fffd5000",
           "device": {
             "model": "register_block",
@@ -111,9 +103,9 @@
         "base": 4294111232,
         "channel": 2,
         "irq": 90,
-        "completion_ticks": 145,
-        "timing": "145 guest ticks between an admitted request and its answer is the first declared delay that kept the acquisition worker submitting. It is a test value, not measured hardware latency.",
-        "basis": "Input-capture bank the X-Pro2 5.11 acquisition worker submits through. The worker at guest 0x00bcadac stores two words to the channel-2 transmit register 0xfff2f044 through the PL330, polls the status word at 0xfff2f04c and clears bits 0 and 16 by writing them back. With the bank absent a strict boot refuses 0xfff2f04c; with a bank that admits the transfer and never answers, the worker submits once, its callback at guest 0x00bcabbc never runs and progress stops; with the answer delivered it submitted 32 times in the same window. The page and the channel come from the addresses the guest itself uses; the 0xa0 bank control word and the other channels stay unread, so no claim is made about them."
+        "completion_ticks": 9000,
+        "timing": "Completion latency is a bracketed test value from the channel-2 completion tests, not measured hardware timing.",
+        "basis": "X-Pro2 5.11: the startup worker's kernel input service (handler 0x51b04, SDK caller 0xba0398) resets channel 2 at +0x40 and sets bank control bits at +0xa0, and the PL330 stores its two-word request to channel 2's transmit register at 0xfff2f044. The app driver 0xb2a340 polls channel status words at +0xc with 0x20-byte channel spacing and 0xb2a3a4 acknowledges bits 0 and 16 at the same word. The bank's status output drives GIC line 90."
       },
       "execution_clock": {
         "basis": "Borrowed from the X-T20 2.11 body, not measured on an X-Pro2. X-T20 basis: Estimated from camera timing: the marker log read over the live service on 2026-10-22 (a REC re-entry) times step 0x02010100 at 0.182 ms and step 0x02040100 at 0.128 ms (medians of 2 and 3); the strict REC run executes 36082 and 24216 instructions in them, about 198 and 189 million instructions per second, or 4 per 48 MHz tick. Both steps send messages and set state without waiting for hardware; steps with waits give lower rates (0x02010200 141, 0x02010500 139, live-view frames 147 million per second) and 0x02010300, whose busy-wait costs instructions in proportion to the clock, a higher one. Without a declared clock each core executes one instruction per tick, about 20 times fewer than the xpro-lab model's 1 ns per instruction.",

@@ -394,6 +394,10 @@
       "location": "rear",
       "manual_page": 4,
       "short_name": "FOCUS",
+      "connection_ids": [
+        "controls-contacts-13-3-13-4-13-5-13-6",
+        "controls-adc-3"
+      ],
       "assignable": false,
       "pushable": true,
       "default_function": "Tilt or press to select the focus area.",

@@ -61,6 +61,11 @@ class AdcIntervalVariant1(TypedDict, total=False):
     when: NotRequired[AdcCondition | None]
 
 
+class AdcLadder(TypedDict, total=False):
+    bands: Required[list[AdcInterval]]
+    connection_id: Required[str]
+
+
 class AdcTerm(TypedDict, total=False):
     connection_id: Required[str]
     interval: Required[AdcInterval]
@@ -2916,6 +2921,7 @@ type ElectricalInput = (
     | ElectricalInputVariant6
     | ElectricalInputVariant7
     | ElectricalInputVariant8
+    | ElectricalInputVariant9
 )
 
 
@@ -2991,6 +2997,15 @@ class ElectricalInputVariant8(TypedDict, total=False):
     kind: Required[Literal["serial_status"]]
     mask: Required[int]
     register: Required[int]
+
+
+class ElectricalInputVariant9(TypedDict, total=False):
+    callback: Required[int]
+    difference: Required[int]
+    expected_result: Required[int]
+    kind: Required[Literal["adc_index_difference"]]
+    minuend: Required[AdcLadder]
+    subtrahend: Required[AdcLadder]
 
 
 class EncoderLevels(TypedDict, total=False):

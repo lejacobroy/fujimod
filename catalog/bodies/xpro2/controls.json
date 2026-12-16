@@ -675,6 +675,10 @@
       "location": "top",
       "manual_page": 59,
       "short_name": "ISO",
+      "connection_ids": [
+        "controls-adc-5",
+        "controls-adc-6"
+      ],
       "assignable": false,
       "pushable": false,
       "positions": [

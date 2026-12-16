@@ -1128,6 +1128,10 @@ pub fn digital_key(
 pub struct ContactPattern {
     /// `(port, pin, level)` of each contact.
     pub contacts: Vec<(u8, u8, bool)>,
+    /// Levels the contacts return to when a momentary control (a pad, a
+    /// button or a momentary lever) is released: the body's declared
+    /// power-on levels. A switch position stays where it is set.
+    pub released: Option<Vec<(u8, u8, bool)>>,
 }
 
 /// The contact levels a debug key name stands for, when its firmware input
@@ -1143,23 +1147,46 @@ pub fn contact_pattern(
         .map(|ids| decode::<FirmwareControlIds>(ids, "firmware control IDs"))
         .transpose()?;
     let found = ids.iter().flat_map(|ids| &ids.inputs).find_map(|input| {
+        let InputTarget::Control { control_id } = &input.target else {
+            return None;
+        };
         let named = input
             .debug_key
             .as_ref()
-            .is_some_and(|key| key.eq_ignore_ascii_case(name))
-            && matches!(input.target, InputTarget::Control { .. });
+            .is_some_and(|key| key.eq_ignore_ascii_case(name));
         match &input.electrical {
             Some(ElectricalInput::GpioContacts {
                 connection_id,
                 expected_levels,
                 ..
-            }) if named => Some((connection_id.clone(), expected_levels.clone())),
+            }) if named => Some((
+                control_id.clone(),
+                connection_id.clone(),
+                expected_levels.clone(),
+            )),
             _ => None,
         }
     });
-    let Some((connection_id, levels)) = found else {
+    let Some((control_id, connection_id, levels)) = found else {
         return Ok(None);
     };
+    let physical: Option<PhysicalControls> = selection
+        .physical_controls
+        .as_ref()
+        .map(|controls| decode(controls, "physical controls"))
+        .transpose()?;
+    let base = control_id.split('.').next().unwrap_or_default();
+    let momentary = physical
+        .as_ref()
+        .and_then(|physical| physical.controls.get(base))
+        .and_then(|control| control.behavior.as_ref())
+        .is_some_and(|behavior| match behavior {
+            ControlBehavior::Pad { .. }
+            | ControlBehavior::Button { .. }
+            | ControlBehavior::Shutter { .. } => true,
+            ControlBehavior::Lever { momentary, .. } => *momentary == Some(true),
+            _ => false,
+        });
     let connection = selection
         .body
         .connections
@@ -1181,12 +1208,38 @@ pub fn contact_pattern(
             pins.len()
         ));
     }
+    let resting = selection
+        .body
+        .hardware
+        .as_ref()
+        .and_then(|hardware| hardware.reset_inputs.as_ref())
+        .and_then(|inputs| inputs.gpio_input.as_ref())
+        .map(|input| &input.levels);
+    let released = match (momentary, resting) {
+        (false, _) => None,
+        (true, Some(words)) => Some(
+            pins.iter()
+                .map(|&(port, pin)| {
+                    let word = words.get(usize::from(port)).copied().ok_or_else(|| {
+                        format!("{name} reads GPIO bank {port}, which has no declared level")
+                    })?;
+                    Ok((port, pin, (word >> pin) & 1 == 1))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        ),
+        (true, None) => {
+            return Err(format!(
+                "{name} is momentary, but the body declares no GPIO levels to release it to"
+            ));
+        }
+    };
     Ok(Some(ContactPattern {
         contacts: pins
             .into_iter()
             .zip(levels)
             .map(|((port, pin), level)| (port, pin, level))
             .collect(),
+        released,
     }))
 }
 
@@ -1301,8 +1354,15 @@ pub fn analog_key(selection: &ResolvedSelection, name: &str) -> Result<Option<An
     else {
         return Ok(None);
     };
+    // A band that needs other scanner rows released holds for a press of
+    // this key alone, which is what a named key drives.
     let (band, shifted) = match intervals.as_slice() {
-        [band] if band.condition().is_none() && band.exclusions().is_empty() => {
+        [band]
+            if matches!(
+                band.condition(),
+                None | Some(AdcCondition::RowsInactive { .. })
+            ) && band.exclusions().is_empty() =>
+        {
             (band.clone(), Vec::new())
         }
         _ => match shifted_bands(intervals) {
@@ -1663,6 +1723,67 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The X-Pro2's focus stick and focus mode selector are contact patterns
+    /// over GPIO banks 13 and 10, and its shutter speed dial is an ADC band.
+    #[test]
+    fn xpro2_focus_stick_focus_mode_and_shutter_dial_keys_resolve() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xpro2-511")
+            .unwrap();
+        let pattern = |name| {
+            super::contact_pattern(&selection, name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} has no contact pattern"))
+                .contacts
+        };
+        for (name, levels) in [
+            ("8DIR_U", [false, true, true, true]),
+            ("8DIR_D", [true, false, true, true]),
+            ("8DIR_R", [true, true, false, true]),
+            ("8DIR_L", [true, true, true, false]),
+        ] {
+            let expected: Vec<_> = (3..=6)
+                .zip(levels)
+                .map(|(pin, level)| (13, pin, level))
+                .collect();
+            assert_eq!(pattern(name), expected, "{name}");
+            // The stick springs back to its declared resting levels.
+            let released = super::contact_pattern(&selection, name)
+                .unwrap()
+                .unwrap()
+                .released;
+            assert_eq!(
+                released,
+                Some((3..=6).map(|pin| (13, pin, true)).collect()),
+                "{name}"
+            );
+        }
+        for (name, levels) in [
+            ("MF_AF_A", [true, false]),
+            ("MF_AF_C", [true, true]),
+            ("MF_AF_M", [false, true]),
+        ] {
+            assert_eq!(
+                pattern(name),
+                vec![(10, 9, levels[0]), (10, 10, levels[1])],
+                "{name}"
+            );
+            // A selector position stays where it is set.
+            let released = super::contact_pattern(&selection, name)
+                .unwrap()
+                .unwrap()
+                .released;
+            assert_eq!(released, None, "{name}");
+        }
+        let dial = super::analog_key(&selection, "S-1/250").unwrap().unwrap();
+        assert_eq!(dial.channel, 6);
+        // The stick's press is a band of the selector's ladder that counts
+        // only while no direction row is pressed.
+        let press = super::analog_key(&selection, "8DIR_PUSH").unwrap().unwrap();
+        assert_eq!(press.channel, 3);
     }
 
     #[test]

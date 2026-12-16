@@ -441,8 +441,9 @@ pub enum KeyWire {
     Analog(fujimod_catalog_wiring::AnalogKey),
     /// One step of a command dial; a press turns it, a release does nothing.
     Dial(fujimod_catalog_wiring::DialStep),
-    /// A switch position read from several GPIO contacts together; a press
-    /// sets every contact, and a release leaves the switch where it is.
+    /// A position read from several GPIO contacts together; a press sets
+    /// every contact, and a release returns a momentary control's contacts
+    /// to rest and leaves a switch where it is.
     Contacts(fujimod_catalog_wiring::ContactPattern),
 }
 
@@ -600,7 +601,12 @@ impl Board {
                 }
                 Ok(())
             }
-            KeyWire::Contacts(_) => Ok(()),
+            KeyWire::Contacts(pattern) => {
+                for &(port, pin, level) in pattern.released.iter().flatten() {
+                    self.gpio_input(port, pin, level)?;
+                }
+                Ok(())
+            }
         }
     }
 

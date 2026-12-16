@@ -2007,8 +2007,7 @@
       "event": 59,
       "debug_key": "8DIR_PUSH",
       "target": {
-        "kind": "control",
-        "control_id": "focus_stick"
+        "kind": "unclaimed"
       },
       "scanner": {
         "index": 21,
@@ -4096,6 +4095,17 @@
       "target": {
         "kind": "control",
         "control_id": "focus_stick.left"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
+      "id": "debug-59",
+      "event": 59,
+      "debug_key": "8DIR_PUSH",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick"
       },
       "scanner": null,
       "electrical": null

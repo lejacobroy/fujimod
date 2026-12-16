@@ -44,6 +44,10 @@
     },
     {
       "id": "row-10",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_mode_selector"
+      },
       "electrical": {
         "kind": "gpio_contacts",
         "connection_id": "controls-contacts-10-9-10-10",
@@ -57,6 +61,10 @@
     },
     {
       "id": "row-11",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_mode_selector"
+      },
       "electrical": {
         "kind": "gpio_contacts",
         "connection_id": "controls-contacts-10-9-10-10",
@@ -70,6 +78,10 @@
     },
     {
       "id": "row-12",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_mode_selector"
+      },
       "electrical": {
         "kind": "gpio_contacts",
         "connection_id": "controls-contacts-10-9-10-10",
@@ -82,7 +94,181 @@
       "basis": "The kind_5 row's callback compares GPIO bank 10 pins 9 and 10, the focus mode selector's contacts, against this position's pattern: 0xb48118 stores the two pin levels at 0xe87ab4 and 0xe87ab5, and the callback requires bytes 0 and 1. The X-T20 2.11 rows 71 to 73 read the same pins with the same patterns."
     },
     {
+      "id": "row-13",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.up"
+      },
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          false,
+          true,
+          true,
+          true
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-14",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.down"
+      },
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          true,
+          false,
+          true,
+          true
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-15",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.right"
+      },
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          true,
+          true,
+          false,
+          true
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-16",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick.left"
+      },
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          true,
+          true,
+          true,
+          false
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-17",
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          false,
+          true,
+          false,
+          true
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-18",
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          true,
+          false,
+          false,
+          true
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-19",
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          false,
+          true,
+          true,
+          false
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-20",
+      "electrical": {
+        "kind": "gpio_contacts",
+        "connection_id": "controls-contacts-13-3-13-4-13-5-13-6",
+        "expected_levels": [
+          true,
+          false,
+          true,
+          false
+        ],
+        "callback": 11824336
+      },
+      "basis": "The kind_5 row's callback 0xb46cd0 turns four direction flags at 0xe87abc into one physical key and compares it with the row's: the input poll at 0xb48274, after it reads the focus mode contacts and the shutter speed dial, stores the inverted levels of GPIO bank 13 pins 3, 4, 5 and 6 (read through 0xb0c294 as 0xd0003 to 0xd0006) at 0xe87abc, 0xe87ac0, 0xe87ac4 and 0xe87ac8, so a pressed contact reads low; the callback gives up and right or left precedence over up alone, then down and right or left over down alone, then right, then left. The pins read high in the declared power-on GPIO words. The X-T2 4.41 callback 0xc97c80 is the same routine over 0x1005004 with its own physical keys, and the X-T4 2.12 reads its focus stick as four active-low contacts the same way."
+    },
+    {
+      "id": "row-21",
+      "target": {
+        "kind": "control",
+        "control_id": "focus_stick"
+      },
+      "electrical": {
+        "kind": "adc",
+        "connection_id": "controls-adc-3",
+        "intervals": [
+          {
+            "kind": "configuration_u16",
+            "lower": 14334,
+            "upper": 14332,
+            "when": {
+              "kind": "rows_inactive",
+              "rows": [
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20
+              ]
+            }
+          }
+        ],
+        "callback": 11826568,
+        "expected_result": 1
+      },
+      "basis": "The kind_5 row's callback 0xb47588 returns one only when none of the four focus stick direction flags at 0xe87abc is set and the ADC channel 3 sample at 0xe87972 lies between the configuration u16 bounds at 0x37fe (lower) and 0x37fc (upper), read through 0xb94ac4; the band sits on the same resistor ladder as the selector, AF-L, Q, DISP/BACK, delete, playback and MENU/OK rows. The released-direction condition is expressed through the eight direction rows, which hold their pressed state exactly when one of the flags selects them."
+    },
+    {
       "id": "row-54",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -100,6 +286,10 @@
     },
     {
       "id": "row-55",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -117,6 +307,10 @@
     },
     {
       "id": "row-56",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -134,6 +328,10 @@
     },
     {
       "id": "row-57",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -151,6 +349,10 @@
     },
     {
       "id": "row-58",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -168,6 +370,10 @@
     },
     {
       "id": "row-59",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -185,6 +391,10 @@
     },
     {
       "id": "row-60",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -202,6 +412,10 @@
     },
     {
       "id": "row-61",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -219,6 +433,10 @@
     },
     {
       "id": "row-62",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -236,6 +454,10 @@
     },
     {
       "id": "row-63",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -253,6 +475,10 @@
     },
     {
       "id": "row-64",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -270,6 +496,10 @@
     },
     {
       "id": "row-65",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -287,6 +517,10 @@
     },
     {
       "id": "row-66",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -304,6 +538,10 @@
     },
     {
       "id": "row-67",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -321,6 +559,10 @@
     },
     {
       "id": "row-68",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -338,6 +580,10 @@
     },
     {
       "id": "row-69",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",
@@ -365,6 +611,10 @@
     },
     {
       "id": "row-70",
+      "target": {
+        "kind": "control",
+        "control_id": "shutter_speed_dial"
+      },
       "electrical": {
         "kind": "adc",
         "connection_id": "controls-adc-6",

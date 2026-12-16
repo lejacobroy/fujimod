@@ -620,6 +620,16 @@
       ]
     },
     {
+      "id": "controls-adc-5",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 5
+        }
+      ]
+    },
+    {
       "id": "controls-adc-6",
       "kind": "control",
       "signals": [

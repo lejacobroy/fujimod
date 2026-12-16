@@ -107,6 +107,14 @@ pub enum WireKind {
         terms: Vec<(u8, AdcInterval)>,
         expected_result: u32,
     },
+    /// Active when the minuend ladder's band index minus the subtrahend
+    /// ladder's, modulo their common band count, equals `difference`.
+    AdcIndexDifference {
+        minuend: (u8, Vec<AdcInterval>),
+        subtrahend: (u8, Vec<AdcInterval>),
+        difference: u32,
+        expected_result: u32,
+    },
     SerialStatus {
         /// Base address of the serial controller block.
         base: u64,
@@ -167,6 +175,14 @@ impl WireKind {
             Self::AdcConjunction { terms, .. } => terms
                 .iter()
                 .map(|(channel, interval)| (*channel, interval))
+                .collect(),
+            Self::AdcIndexDifference {
+                minuend,
+                subtrahend,
+                ..
+            } => [minuend, subtrahend]
+                .into_iter()
+                .flat_map(|(channel, bands)| bands.iter().map(|band| (*channel, band)))
                 .collect(),
             _ => Vec::new(),
         }
@@ -767,6 +783,24 @@ impl Resolver<'_> {
                         ))
                     })
                     .collect::<Result<_, String>>()?,
+                expected_result: *expected_result,
+            },
+            ElectricalInput::AdcIndexDifference {
+                minuend,
+                subtrahend,
+                difference,
+                expected_result,
+                ..
+            } => WireKind::AdcIndexDifference {
+                minuend: (
+                    self.one_adc_channel(&minuend.connection_id)?,
+                    minuend.bands.clone(),
+                ),
+                subtrahend: (
+                    self.one_adc_channel(&subtrahend.connection_id)?,
+                    subtrahend.bands.clone(),
+                ),
+                difference: *difference,
                 expected_result: *expected_result,
             },
             ElectricalInput::AdcTransition {

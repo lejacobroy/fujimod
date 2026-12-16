@@ -2034,6 +2034,100 @@ mod tests {
         }
     }
 
+    /// The X-Pro2 reads its sensitivity dial as table 0xd91850 at the ring's
+    /// ADC 5 band index minus the shutter speed dial's ADC 6 band index,
+    /// modulo 22. Whatever the shutter speed dial's position, every
+    /// sensitivity position compiles to levels the firmware reads as it.
+    #[test]
+    fn xpro2_sensitivity_dial_reads_against_the_shutter_speed_dial() {
+        use fujimod_emulator_devices::parts::switch_panel::{Signal, SwitchPanel};
+        const RING: [u8; 22] = [
+            106, 127, 126, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112,
+            111, 110, 109, 108, 107,
+        ];
+        const DIAL: [u8; 22] = [
+            88, 89, 90, 91, 92, 93, 94, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 105, 105, 88,
+            88, 88,
+        ];
+        // Synthetic configuration: 22 contiguous bands of 45 levels per
+        // channel, rising on the dial and falling on the ring.
+        let dial_band = |n: usize| (30 + 45 * n as u16, 74 + 45 * n as u16);
+        let ring_band = |n: usize| (975 - 45 * n as u16, 1019 - 45 * n as u16);
+        let mut calibration = vec![0u8; 0x3900];
+        let mut put = |offset: usize, value: u16| {
+            calibration[offset..offset + 2].copy_from_slice(&value.to_le_bytes())
+        };
+        for n in 0..22 {
+            let (low, high) = dial_band(n);
+            put(0x36c2 + 4 * n, low);
+            put(0x36c0 + 4 * n, high);
+            let (low, high) = ring_band(n);
+            put(0x376a + 4 * n, low);
+            put(0x3768 + 4 * n, high);
+        }
+        let band = |bands: &dyn Fn(usize) -> (u16, u16), level: u16| {
+            (0..22)
+                .find(|&n| (bands(n).0..=bands(n).1).contains(&level))
+                .unwrap_or_else(|| panic!("level {level} is in no band"))
+        };
+        let registers = json!([
+            [["Pc", 0x40000], ["Pstate", 0xd3]],
+            [["Pc", 0x40000], ["Pstate", 0xd3]],
+        ]);
+        let definition = definition("xpro2-511", &[], registers, &[], &assets(), None).unwrap();
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let located = fujimod_catalog_wiring::locate(&resolved.reference).unwrap();
+        let controls = fujimod_emulator_controls::compile(
+            &located,
+            &definition,
+            Some(&calibration),
+            54_000_000,
+        )
+        .unwrap();
+        for control in ["sensitivity_dial", "shutter_speed_dial"] {
+            assert!(
+                !controls
+                    .problems
+                    .iter()
+                    .any(|problem| problem.control == control),
+                "{control} is not offered"
+            );
+        }
+        // Physical keys of the sensitivity positions, in controls.json order.
+        let positions: Vec<(&str, u8)> = [
+            "A", "200", "250", "320", "400", "500", "640", "800", "1000", "1250", "1600", "2000",
+            "2500", "3200", "4000", "5000", "6400", "8000", "10000", "12800", "H", "L",
+        ]
+        .into_iter()
+        .zip([
+            106, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
+            124, 125, 126, 127, 107,
+        ])
+        .collect();
+        let mut panel = SwitchPanel::new(controls.wiring).unwrap();
+        for (dial, dial_key) in [("A", 88), ("4000", 90), ("60", 97), ("B", 105)] {
+            panel = panel.transition("shutter_speed_dial", dial).unwrap();
+            for (position, key) in &positions {
+                let next = panel.transition("sensitivity_dial", position).unwrap();
+                let mut levels = BTreeMap::new();
+                for signal in next.signals().unwrap() {
+                    if let Signal::Analog { channel, value, .. } = signal {
+                        levels.insert(channel, value);
+                    }
+                }
+                let dial_index = band(&dial_band, levels[&6]);
+                let ring_index = band(&ring_band, levels[&5]);
+                assert_eq!(DIAL[dial_index], dial_key, "dial {dial}, ISO {position}");
+                assert_eq!(
+                    RING[(ring_index + 22 - dial_index) % 22],
+                    *key,
+                    "dial {dial}, ISO {position}"
+                );
+                panel = next;
+            }
+        }
+    }
+
     #[test]
     fn xpro2_declares_independent_sd_hosts() {
         let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();

@@ -710,6 +710,27 @@ fn prepare(
     Ok(prepared)
 }
 
+/// Poses of a component the enumeration in [`compile`] can admit: every
+/// combination of positions in which each manual control has at most one
+/// momentary action held. A focus stick whose four directions are contacts
+/// and whose press shares a ladder with the other buttons joins all of them
+/// into one component, but it is still held one way at a time.
+fn admissible_poses(group: &[Prepared]) -> usize {
+    let mut parents: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for control in group {
+        let (latched, held) = parents.entry(control.parent.as_str()).or_insert((1, 0));
+        if control.momentary {
+            *held = held.saturating_add(control.positions.len().saturating_sub(1));
+        } else {
+            *latched = latched.saturating_mul(control.positions.len());
+        }
+    }
+    parents
+        .values()
+        .map(|(latched, held)| latched.saturating_mul(held.saturating_add(1)))
+        .fold(1usize, usize::saturating_mul)
+}
+
 fn targets(control: &Prepared) -> BTreeSet<&Target> {
     control
         .masks
@@ -800,12 +821,15 @@ pub fn compile(
     let mut circuits = Vec::new();
     for mut group in groups {
         group.sort_by(|a, b| a.id.cmp(&b.id));
-        let count: usize = group
+        if admissible_poses(&group) > 4096 {
+            return Err("Contact component exceeds 4096 declared combinations".into());
+        }
+        let enumerated = group
             .iter()
             .map(|control| control.positions.len())
-            .product();
-        if count > 4096 {
-            return Err("Contact component exceeds 4096 declared combinations".into());
+            .try_fold(1usize, usize::checked_mul);
+        if enumerated.is_none_or(|count| count > 1 << 16) {
+            return Err("Contact component exceeds 65536 enumerated combinations".into());
         }
         let mut cases = Vec::new();
         let mut initial: Vec<Vec<String>> = Vec::new();

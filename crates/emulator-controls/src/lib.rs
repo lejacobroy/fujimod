@@ -857,4 +857,126 @@ mod tests {
         };
         assert!(super::adc_levels(&outside, Some(calibration)).is_err());
     }
+
+    /// One control with several actions, each on its own wire.
+    fn multi(id: &str, actions: &[(&str, WireKind)], first: u64) -> LocatedControl {
+        let key = |action: &str| format!("{}_{}", id.to_uppercase(), action.to_uppercase());
+        LocatedControl {
+            id: id.into(),
+            name: id.to_uppercase(),
+            kind: "joystick".into(),
+            mechanical: false,
+            unavailable: None,
+            keys: actions.iter().map(|(action, _)| key(action)).collect(),
+            input: actions
+                .iter()
+                .zip(first..)
+                .map(|((action, kind), index)| {
+                    (
+                        key(action),
+                        vec![Wire {
+                            kind: kind.clone(),
+                            scanner_record: Some(record(index)),
+                        }],
+                    )
+                })
+                .collect(),
+            actions: actions
+                .iter()
+                .map(|(action, _)| ((*action).into(), vec![key(action)]))
+                .collect(),
+            positions: Vec::new(),
+            interface: None,
+        }
+    }
+
+    #[test]
+    fn a_stick_whose_press_shares_a_ladder_counts_one_held_direction_at_a_time() {
+        // The X-Pro2's ADC 3 ladder: six buttons, the selector's four
+        // directions and the focus stick's press, whose four directions are
+        // GPIO contacts. Fifteen two-position inputs make 32768 raw
+        // combinations, but a stick or selector is held one way at a time.
+        let gpio = |pin| WireKind::Gpio {
+            port: 1,
+            pin,
+            active_level: 0,
+        };
+        let mut controls: Vec<LocatedControl> = (0..6)
+            .map(|n| {
+                let lower = 50 * n as u16;
+                button(
+                    &format!("b{n}"),
+                    &format!("B{n}"),
+                    band(lower, lower + 49),
+                    n,
+                )
+            })
+            .collect();
+        controls.push(multi(
+            "selector",
+            &[
+                ("up", band(300, 349)),
+                ("down", band(350, 399)),
+                ("left", band(400, 449)),
+                ("right", band(450, 499)),
+            ],
+            6,
+        ));
+        controls.push(multi(
+            "stick",
+            &[
+                ("up", gpio(0)),
+                ("down", gpio(1)),
+                ("left", gpio(2)),
+                ("right", gpio(3)),
+                ("press", band(500, 549)),
+            ],
+            10,
+        ));
+        let located = Located {
+            controls,
+            scanner_stable_offset: Some(21),
+            calibration: None,
+            analog_levels: 1024,
+        };
+        let definition = json!({
+            "devices": {"nodes": [
+                {"name": "gpio", "model": {"kind": "gpio", "options": {"input_levels": [0, 0xffff]}}},
+                {"name": "adc", "model": {"kind": "adc", "options": {"samples": [0, 0, 1023, 0]}}},
+            ]},
+            "execution": {"mappings": [], "ram": [{"base": 0, "size": 0x10000}]},
+        });
+        let controls = super::compile(&located, &definition, None, 12_000_000).unwrap();
+        assert!(controls.problems.is_empty());
+        let [circuit] = controls.wiring.circuits.as_slice() else {
+            panic!("one component: {:?}", controls.wiring.circuits.len());
+        };
+        let index = |id: &str| circuit.controls.iter().position(|c| c == id).unwrap();
+        let (up, press, b0) = (index("stick.up"), index("stick.press"), index("b0"));
+        assert!(
+            !circuit
+                .cases
+                .iter()
+                .any(|case| case.positions[up] == "pressed" && case.positions[press] == "pressed")
+        );
+        // Holding the stick up leaves the ladder free for one button.
+        let both = circuit
+            .cases
+            .iter()
+            .find(|case| {
+                case.positions
+                    .iter()
+                    .enumerate()
+                    .all(|(i, position)| (position == "pressed") == (i == up || i == b0))
+            })
+            .unwrap();
+        assert!(both.signals.iter().any(|signal| matches!(
+            signal,
+            Signal::Analog {
+                channel: 2,
+                value: 0..=49,
+                ..
+            }
+        )));
+    }
 }

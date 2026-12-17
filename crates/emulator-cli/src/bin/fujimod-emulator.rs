@@ -48,6 +48,8 @@ ff80 session reads the device information, then each range in order, and prints 
 adc ({channel, sample}),\n\
 picture (a picture spec, as\n\
 the description's picture), picture_ev (stops) or picture_focus (N, N% or none).\n\
+An application-profile set on a calibrated dial (an ADC ladder) waits for the firmware to load\n\
+its configuration, then the run replaces the provisional panel with the calibrated one.\n\
 Each of CAMERA and ACTIONS is a file path, - for standard input (one of them at most), or inline\n\
 JSON (an argument starting with { or [). Relative paths inside resolve from that file's directory,\n\
 or the current directory for inline or standard-input JSON.\n\n\
@@ -1035,12 +1037,19 @@ fn run_exr2(mut boot_options: Boot) -> Result<Outcome, String> {
             .write_physical(*address, &word.to_le_bytes())?;
     }
     session.board.set_execution_policy(execution_policy)?;
-    boot::host::schedule_positions(
+    if let Some(awaited) = boot::host::schedule_positions(
         &mut session,
         &selection,
         boot::EXR2_TICKS_PER_SECOND,
         &boot_options.actions.positions,
-    )?;
+    )?
+    .first()
+    {
+        return Err(format!(
+            "physical control is unavailable: {}",
+            awaited.control
+        ));
+    }
     let trace = pc_trace
         .as_ref()
         .map(|output| output.begin(&session))
@@ -1381,11 +1390,14 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
         snapshot.restore(session)?;
     }
     session.board.set_execution_policy(policy)?;
-    boot::host::schedule_positions(
-        session,
+    let mut awaited = boot::host::AwaitedPositions::new(
+        boot::host::schedule_positions(
+            session,
+            &resolved.reference,
+            started.ticks_per_second,
+            &options.actions.positions,
+        )?,
         &resolved.reference,
-        started.ticks_per_second,
-        &options.actions.positions,
     )?;
     session.board.install_discovery_callee_stubs(&stubs)?;
     let trace = trace_output
@@ -1456,6 +1468,10 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             board.board.adc_input(channel, sample)?;
             adc_events.pop_front();
         }
+        let next_awaited = {
+            let boot::application::Board::Shared(session) = &mut board.board;
+            awaited.apply(session, &resolved.reference, board.ticks_per_second)?
+        };
         let next_patch = patches.advance(&board.board, now, start, board.ticks_per_second)?;
         if let Some(loaded) = &mut loaded_mod {
             loaded.advance(&board.board, now, &stubbed)?;
@@ -1492,8 +1508,10 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             .chain(next_power)
             .chain(next_picture)
             .chain(next_adc)
+            .chain(next_awaited)
             .min())
     })?;
+    awaited.finish()?;
     if let Some(directory) = &output {
         frames.capture(directory, started.display_frames(), &mut sequences)?;
         frames.finish()?;

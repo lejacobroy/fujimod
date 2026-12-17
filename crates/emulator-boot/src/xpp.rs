@@ -2171,6 +2171,31 @@ mod tests {
     /// electrical input. The ADC 3 ladder holds the focus stick's press
     /// while the stick's directions are GPIO contacts, so the buttons, the
     /// selector and the stick form one component of 2^15 raw combinations.
+    /// The contact driver refuses a pose with more than 128 observations or
+    /// an observation over 64 bytes. The sensitivity ring's poses check both
+    /// ladders' 44 bands: one observation per band was 176 and kept the
+    /// firmware's calibrated panel from connecting.
+    #[test]
+    fn xpro2_panel_poses_fit_the_contact_driver() {
+        let controls = xpro2_controls();
+        for actuator in &controls.confirmation.actuators {
+            for pose in &actuator.states {
+                let observations = pose.ready.iter().chain(&pose.expected);
+                assert!(
+                    pose.ready.len() + pose.expected.len() <= 128,
+                    "{} {}",
+                    actuator.id,
+                    pose.position
+                );
+                assert!(
+                    observations
+                        .into_iter()
+                        .all(|check| check.bytes.len() <= 64)
+                );
+            }
+        }
+    }
+
     #[test]
     fn xpro2_panel_offers_every_wired_control() {
         let controls = xpro2_controls();

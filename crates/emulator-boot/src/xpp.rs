@@ -2034,6 +2034,148 @@ mod tests {
         }
     }
 
+    /// Band `n` of the synthetic X-Pro2 shutter speed dial (ADC 6), rising.
+    fn xpro2_dial_band(n: usize) -> (u16, u16) {
+        (30 + 45 * n as u16, 74 + 45 * n as u16)
+    }
+
+    /// Band `n` of the synthetic X-Pro2 sensitivity ring (ADC 5), falling.
+    fn xpro2_ring_band(n: usize) -> (u16, u16) {
+        (975 - 45 * n as u16, 1019 - 45 * n as u16)
+    }
+
+    /// The X-Pro2 panel compiled over a synthetic configuration block: 22
+    /// contiguous bands of 45 levels on the shutter speed dial and the
+    /// sensitivity ring; 40-level bands rising from level 30 in offset order
+    /// on the ADC 3 buttons, below the rest level the body declares; and
+    /// 48-level bands falling from the top of the range on the exposure
+    /// compensation dial's twenty thirds of a stop, so the body's resting
+    /// ADC 7 sample reads the seventh band, 0 EV, as it does in the stock
+    /// configuration.
+    fn xpro2_controls() -> fujimod_emulator_controls::Controls {
+        use fujimod_catalog_controls::AdcInterval;
+        use fujimod_catalog_wiring::WireKind;
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let located = fujimod_catalog_wiring::locate(&resolved.reference).unwrap();
+        let mut calibration = vec![0u8; 0x3900];
+        let mut put = |offset: usize, value: u16| {
+            calibration[offset..offset + 2].copy_from_slice(&value.to_le_bytes())
+        };
+        for n in 0..22 {
+            let (low, high) = xpro2_dial_band(n);
+            put(0x36c2 + 4 * n, low);
+            put(0x36c0 + 4 * n, high);
+            let (low, high) = xpro2_ring_band(n);
+            put(0x376a + 4 * n, low);
+            put(0x3768 + 4 * n, high);
+        }
+        let mut ladders: BTreeMap<u8, BTreeSet<(u32, u32)>> = BTreeMap::new();
+        for wire in located
+            .controls
+            .iter()
+            .flat_map(|control| control.input.values().flatten())
+        {
+            if let WireKind::Adc {
+                channel, intervals, ..
+            } = &wire.kind
+            {
+                for interval in intervals {
+                    if let AdcInterval::ConfigurationU16 { lower, upper, .. } = interval {
+                        ladders
+                            .entry(*channel)
+                            .or_default()
+                            .insert((*lower, *upper));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ladders.keys().copied().collect::<Vec<_>>(),
+            [3, 6, 7],
+            "ladders read from the configuration"
+        );
+        for (n, (lower, upper)) in ladders[&3].iter().enumerate() {
+            put(*lower as usize, 30 + 40 * n as u16);
+            put(*upper as usize, 69 + 40 * n as u16);
+        }
+        for (n, (lower, upper)) in ladders[&7].iter().enumerate() {
+            put(*lower as usize, 976 - 48 * n as u16);
+            put(*upper as usize, 1023 - 48 * n as u16);
+        }
+        let registers = json!([
+            [["Pc", 0x40000], ["Pstate", 0xd3]],
+            [["Pc", 0x40000], ["Pstate", 0xd3]],
+        ]);
+        let definition = definition("xpro2-511", &[], registers, &[], &assets(), None).unwrap();
+        fujimod_emulator_controls::compile(&located, &definition, Some(&calibration), 54_000_000)
+            .unwrap()
+    }
+
+    /// With a configuration that gives every ladder its bands, the X-Pro2
+    /// panel compiles in one piece and offers every control that has an
+    /// electrical input. The ADC 3 ladder holds the focus stick's press
+    /// while the stick's directions are GPIO contacts, so the buttons, the
+    /// selector and the stick form one component of 2^15 raw combinations.
+    #[test]
+    fn xpro2_panel_offers_every_wired_control() {
+        let controls = xpro2_controls();
+        let offered: BTreeSet<&str> = controls
+            .confirmation
+            .catalog
+            .iter()
+            .filter(|input| input.supported)
+            .map(|input| input.id.as_str())
+            .collect();
+        let expected = BTreeSet::from([
+            "ae_lock_button",
+            "af_lock_button",
+            "bright_frame_simulation_button",
+            "delete_button",
+            "disp_back_button",
+            "exposure_compensation_dial",
+            "focus_mode_selector",
+            "focus_stick.down",
+            "focus_stick.left",
+            "focus_stick.press",
+            "focus_stick.right",
+            "focus_stick.up",
+            "front_command_dial",
+            "menu_ok_button",
+            "metering_button",
+            "movie_record_button",
+            "playback_button",
+            "quick_menu_button",
+            "rear_command_dial",
+            "selector.down",
+            "selector.left",
+            "selector.right",
+            "selector.up",
+            "sensitivity_dial",
+            "shutter_button",
+            "shutter_speed_dial",
+            "view_mode_button",
+            "viewfinder_selector.toward-grip",
+            "viewfinder_selector.toward-lens",
+        ]);
+        assert_eq!(offered, expected);
+        let unwired: BTreeSet<&str> = controls
+            .problems
+            .iter()
+            .map(|problem| problem.control.as_str())
+            .collect();
+        assert_eq!(
+            unwired,
+            BTreeSet::from([
+                "battery_chamber_cover_latch",
+                "battery_latch",
+                "dial_lock_release",
+                "diopter_adjustment_control",
+                "lens_release_button",
+                "power_switch",
+            ])
+        );
+    }
+
     /// The X-Pro2 reads its sensitivity dial as table 0xd91850 at the ring's
     /// ADC 5 band index minus the shutter speed dial's ADC 6 band index,
     /// modulo 22. Whatever the shutter speed dial's position, every
@@ -2049,41 +2191,12 @@ mod tests {
             88, 89, 90, 91, 92, 93, 94, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 105, 105, 88,
             88, 88,
         ];
-        // Synthetic configuration: 22 contiguous bands of 45 levels per
-        // channel, rising on the dial and falling on the ring.
-        let dial_band = |n: usize| (30 + 45 * n as u16, 74 + 45 * n as u16);
-        let ring_band = |n: usize| (975 - 45 * n as u16, 1019 - 45 * n as u16);
-        let mut calibration = vec![0u8; 0x3900];
-        let mut put = |offset: usize, value: u16| {
-            calibration[offset..offset + 2].copy_from_slice(&value.to_le_bytes())
-        };
-        for n in 0..22 {
-            let (low, high) = dial_band(n);
-            put(0x36c2 + 4 * n, low);
-            put(0x36c0 + 4 * n, high);
-            let (low, high) = ring_band(n);
-            put(0x376a + 4 * n, low);
-            put(0x3768 + 4 * n, high);
-        }
-        let band = |bands: &dyn Fn(usize) -> (u16, u16), level: u16| {
+        let band = |bands: fn(usize) -> (u16, u16), level: u16| {
             (0..22)
                 .find(|&n| (bands(n).0..=bands(n).1).contains(&level))
                 .unwrap_or_else(|| panic!("level {level} is in no band"))
         };
-        let registers = json!([
-            [["Pc", 0x40000], ["Pstate", 0xd3]],
-            [["Pc", 0x40000], ["Pstate", 0xd3]],
-        ]);
-        let definition = definition("xpro2-511", &[], registers, &[], &assets(), None).unwrap();
-        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
-        let located = fujimod_catalog_wiring::locate(&resolved.reference).unwrap();
-        let controls = fujimod_emulator_controls::compile(
-            &located,
-            &definition,
-            Some(&calibration),
-            54_000_000,
-        )
-        .unwrap();
+        let controls = xpro2_controls();
         for control in ["sensitivity_dial", "shutter_speed_dial"] {
             assert!(
                 !controls
@@ -2115,8 +2228,8 @@ mod tests {
                         levels.insert(channel, value);
                     }
                 }
-                let dial_index = band(&dial_band, levels[&6]);
-                let ring_index = band(&ring_band, levels[&5]);
+                let dial_index = band(xpro2_dial_band, levels[&6]);
+                let ring_index = band(xpro2_ring_band, levels[&5]);
                 assert_eq!(DIAL[dial_index], dial_key, "dial {dial}, ISO {position}");
                 assert_eq!(
                     RING[(ring_index + 22 - dial_index) % 22],

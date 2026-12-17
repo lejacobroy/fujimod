@@ -2158,6 +2158,38 @@ mod tests {
             "viewfinder_selector.toward-lens",
         ]);
         assert_eq!(offered, expected);
+        // The command dials turn through their encoders. One firmware step
+        // is a whole phase cycle; the same positive cycle posts the front
+        // dial's decrease (CMD2_L) and the rear dial's increase (CMD_RIGHT).
+        let rotary: BTreeMap<&str, (&str, i32)> = controls
+            .confirmation
+            .interfaces
+            .iter()
+            .filter_map(|interface| match interface {
+                fujimod_emulator_session::contact_driver::Interface::Rotary {
+                    id,
+                    node,
+                    edges_per_step,
+                } => Some((id.as_str(), (node.as_str(), *edges_per_step))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rotary,
+            BTreeMap::from([
+                ("front_command_dial", ("controls-encoder-front", -4)),
+                ("rear_command_dial", ("controls-encoder-rear", 4)),
+            ])
+        );
+        for dial in ["front_command_dial", "rear_command_dial"] {
+            let input = controls
+                .confirmation
+                .catalog
+                .iter()
+                .find(|input| input.id == dial)
+                .unwrap();
+            assert_eq!(input.relative, Some(true), "{dial}");
+        }
         let unwired: BTreeSet<&str> = controls
             .problems
             .iter()

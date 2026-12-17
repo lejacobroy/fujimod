@@ -15,7 +15,48 @@
           }
         }
       ],
-      "dram_basis": "The application profile uses the firmware's address space. Installed DRAM capacity is unknown."
+      "dram_basis": "The application profile uses the firmware's address space. Installed DRAM capacity is unknown.",
+      "encoders": [
+        {
+          "name": "controls-encoder-front",
+          "options": {
+            "phase_ticks": 240000,
+            "pins": [
+              {
+                "port": 1,
+                "pin": 4
+              },
+              {
+                "port": 1,
+                "pin": 5
+              }
+            ],
+            "rest_phase": 2
+          }
+        },
+        {
+          "name": "controls-encoder-rear",
+          "options": {
+            "phase_ticks": 240000,
+            "pins": [
+              {
+                "port": 1,
+                "pin": 2
+              },
+              {
+                "port": 1,
+                "pin": 3
+              }
+            ],
+            "rest_phase": 2
+          }
+        }
+      ],
+      "limits": [
+        "Command-dial edge pacing is borrowed from the X-T20 2.11 body, not measured on an X-Pro2: each declared phase edge is held for 240000 ticks, two periods of the X-T20's measured dial poller. The X-Pro2 5.11 poller 0xb4a154, which 0xb4a4fc registers as a cyclic callback, posts a step after one stable poll (byte +0x14 of each of its four entries at 0xe2a634 is 1).",
+        "The X-Pro2 5.11 dial descriptors are 0xe2a6ec (front: GPIO bank 1 pins 4 and 5, read as 0x10004 and 0x10005) and 0xe2a6c0 (rear: bank 1 pins 2 and 3); 0xb4a89c forms the phase as 2*A+B from those pins. Each descriptor's transition table (0xe2a710, 0xe2a72c) holds 1 for phase 1 to 0 and 2 for phase 0 to 1, and its entries post CMD2_R (0x3d) for 1 and CMD2_L (0x3c) for 2 on the front dial, CMD_LEFT (0x24) for 1 and CMD_RIGHT (0x25) for 2 on the rear. Edges per physical detent are not measured, so the model steps in firmware steps and claims no detent count.",
+        "The declared rest phase 2 (A high, B low) is the declared power-on GPIO bank 1 word 0x1194, borrowed from the X-T20 2.11 measurements; the dials' physical rest position is not established."
+      ]
     },
     "reset_inputs": {
       "adc_input": {

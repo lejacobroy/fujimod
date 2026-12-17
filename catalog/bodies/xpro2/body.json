@@ -637,6 +637,13 @@
       }
     }
   },
+  "power_supply": {
+    "resource": "power",
+    "switch": {
+      "control": "power_switch",
+      "on": "ON"
+    }
+  },
   "storage_slots": [
     {
       "id": "sd_card",
@@ -647,6 +654,16 @@
       "id": "sd_card_2",
       "label": "2",
       "basis": "X-Pro2 specifications: two SD card slots, slot 1 UHS-II and slot 2 UHS-I."
+    }
+  ],
+  "durable_media": [
+    {
+      "kind": "card",
+      "resource": "sd"
+    },
+    {
+      "kind": "flash",
+      "resource": "flash"
     }
   ],
   "connections": [

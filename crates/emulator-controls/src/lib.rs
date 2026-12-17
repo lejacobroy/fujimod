@@ -117,6 +117,10 @@ struct Checks<'a> {
     sources: BTreeMap<u64, &'a fujimod_catalog_wiring::Wire>,
 }
 
+/// The longest calibration run one observation checks; the contact driver
+/// reads at most 64 bytes per observation.
+const CALIBRATION_RUN_BYTES: usize = 64;
+
 fn configuration_offsets(interval: &AdcInterval) -> Option<[u32; 2]> {
     match interval {
         AdcInterval::ConfigurationU16 { lower, upper, .. } => Some([*lower, *upper]),
@@ -178,10 +182,26 @@ impl Checks<'_> {
             }
             tags.clear();
         }
+        // Bands of one ladder sit side by side in the configuration; check
+        // each contiguous run as one observation of at most 64 bytes, so a
+        // dial with many bands on two channels stays within the driver's
+        // bound on a pose's observations.
+        let mut runs: Vec<(u32, usize)> = Vec::new();
         for tag in tags {
+            match runs.last_mut() {
+                Some((start, length))
+                    if tag <= *start + *length as u32
+                        && (tag + 2 - *start) as usize <= CALIBRATION_RUN_BYTES =>
+                {
+                    *length = (*length).max((tag + 2 - *start) as usize);
+                }
+                _ => runs.push((tag, 2)),
+            }
+        }
+        for (tag, length) in runs {
             let raw = self
                 .calibration
-                .and_then(|calibration| calibration.bytes(tag, 2))
+                .and_then(|calibration| calibration.bytes(tag, length))
                 .ok_or("Calibration observation exceeds its input")?;
             match self.location {
                 Some(ConfigurationLocation::Pointer { address }) => ready.push(Check {

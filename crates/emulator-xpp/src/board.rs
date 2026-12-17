@@ -749,6 +749,9 @@ pub fn build_at_epoch(
     {
         return Err("X-Processor Pro processor/GIC wiring differs".into());
     }
+    // Free-running device clocks begin with the epoch (a power cycle starts
+    // late on the timeline).
+    let start = epoch.as_ref().map_or(0, |(tick, _)| *tick);
     let mut devices = DeviceGraph::new();
     let mut nodes = BTreeMap::new();
     let mut inputs = vec![];
@@ -1333,12 +1336,15 @@ pub fn build_at_epoch(
             }
             Model::KeyLines { lines, poll_ticks } => {
                 let (_, external) = gates.as_ref().ok_or("Key lines follow the reset gates")?;
-                devices.attach(Box::new(keys::KeyLines::new(
-                    &lines,
-                    poll_ticks,
-                    pins.clone().ok_or("Key lines follow the GPIO bank")?,
-                    external.clone(),
-                )?))
+                devices.attach(Box::new(
+                    keys::KeyLines::new(
+                        &lines,
+                        poll_ticks,
+                        pins.clone().ok_or("Key lines follow the GPIO bank")?,
+                        external.clone(),
+                    )?
+                    .starting_after(start)?,
+                ))
             }
             Model::Face {
                 base,
@@ -1464,7 +1470,8 @@ pub fn build_at_epoch(
                     &set_bits,
                     &clear_bits,
                     scanout.map(|(output, period)| display::Scanout { output, period }),
-                )?;
+                )?
+                .starting_after(start)?;
                 let output = match handshake_ticks {
                     Some(ticks) => output.with_handshake(ticks)?,
                     None => output,
@@ -1475,7 +1482,9 @@ pub fn build_at_epoch(
                 irqs,
                 period_ticks,
                 timing: None,
-            } => devices.attach(Box::new(display::FrameClock::new(irqs, period_ticks)?)),
+            } => devices.attach(Box::new(
+                display::FrameClock::new(irqs, period_ticks)?.starting_after(start)?,
+            )),
             Model::DisplayFrames {
                 irqs,
                 period_ticks,
@@ -1604,6 +1613,7 @@ pub fn build_at_epoch(
                 ],
                 Box::new(
                     sync::Generator::new(base, interrupts, frame_lines, period_ticks)?
+                        .starting_after(start)?
                         .with_reads_set_after_clear(reads_set_after_clear),
                 ),
             )?,
@@ -1642,7 +1652,8 @@ pub fn build_at_epoch(
                     },
                     pins.clone().ok_or("The lens follows the GPIO bank")?,
                     lines.clone(),
-                )?;
+                )?
+                .starting_after(start)?;
                 devices.register(port, serial::REGISTERS, Box::new(model))?
             }
             Model::Decompressor { base, irq } => devices.register(
@@ -1675,20 +1686,23 @@ pub fn build_at_epoch(
                 positions,
                 step_ticks,
                 poll_ticks,
-            } => devices.attach(Box::new(shutter::Shutter::new(
-                shutter::Wiring {
-                    mode,
-                    motor,
-                    sensors,
-                    line,
-                },
-                shutter::Timing {
-                    step: step_ticks,
-                    poll: poll_ticks,
-                },
-                positions,
-                pins.clone().ok_or("The shutter follows the GPIO bank")?,
-            )?)),
+            } => devices.attach(Box::new(
+                shutter::Shutter::new(
+                    shutter::Wiring {
+                        mode,
+                        motor,
+                        sensors,
+                        line,
+                    },
+                    shutter::Timing {
+                        step: step_ticks,
+                        poll: poll_ticks,
+                    },
+                    positions,
+                    pins.clone().ok_or("The shutter follows the GPIO bank")?,
+                )?
+                .starting_after(start)?,
+            )),
             Model::Flash {
                 controller,
                 aperture,

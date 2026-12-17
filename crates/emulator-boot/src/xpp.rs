@@ -2031,7 +2031,7 @@ pub fn definition(
 mod tests {
     use super::*;
     use fujimod_emulator::board::bus::Mode;
-    use fujimod_emulator_xpp::board::{Spec, build};
+    use fujimod_emulator_xpp::board::{Spec, build, build_at_epoch};
     use std::path::Path;
 
     fn starts() -> Vec<ProcessorStart> {
@@ -2422,6 +2422,36 @@ mod tests {
         built.contacts["sd1"].set(false, false);
         assert!(built.contacts["sd"].present());
         assert!(!built.contacts["sd1"].present());
+    }
+
+    #[test]
+    fn xpro2_board_builds_for_a_power_cycle_epoch() {
+        // A cold epoch starts late on the timeline; every device clock must
+        // begin there, not at tick 0.
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let assembly = assemble(
+            &resolved,
+            &Inputs {
+                starts: &starts(),
+                sub_cpu_registers: &[],
+                assets: &assets(),
+                sensor_image: None,
+            },
+        )
+        .unwrap();
+        let spec: Spec = serde_json::from_value(assembly.devices).unwrap();
+        let flash = BTreeMap::from([(assembly.flash_asset.to_string(), vec![0xff; 0x1000])]);
+        let tick = 918_000_123;
+        let built = build_at_epoch(
+            assembly.execution,
+            spec,
+            &flash,
+            Mode::Strict,
+            fujimod_catalog_configuration::RunEngine::Unicorn,
+            Some((tick, vec![0, 0])),
+        )
+        .unwrap();
+        assert_eq!(built.board.now(), tick);
     }
 
     #[test]

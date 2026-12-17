@@ -2455,6 +2455,38 @@ mod tests {
     }
 
     #[test]
+    fn xpro2_power_supply_names_assembled_nodes() {
+        use fujimod_catalog::reference::DurableMedium;
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let body = &resolved.reference.body;
+        let supply = body.power_supply.as_ref().unwrap();
+        let switch = supply.switch.as_ref().unwrap();
+        assert_eq!(
+            (switch.control.as_str(), switch.on.as_str()),
+            ("power_switch", "ON")
+        );
+        let assembly = assemble(
+            &resolved,
+            &Inputs {
+                starts: &starts(),
+                sub_cpu_registers: &[],
+                assets: &assets(),
+                sensor_image: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(node(&assembly.devices, &supply.resource)["kind"], "power");
+        for medium in &body.durable_media {
+            let (resource, kind) = match medium {
+                DurableMedium::Card { resource } => (resource, "sd"),
+                DurableMedium::Flash { resource } => (resource, "flash"),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(node(&assembly.devices, resource)["kind"], kind);
+        }
+    }
+
+    #[test]
     fn xpp_sd_hosts_require_a_unique_matching_input() {
         let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
         let maps = block_register_layouts(

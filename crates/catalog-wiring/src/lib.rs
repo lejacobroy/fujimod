@@ -1444,8 +1444,92 @@ pub struct DialStep {
     pub control: String,
     /// What counts the dial's quadrature phases.
     pub counter: DialCounter,
-    /// 1 for the dial's increase step, -1 for its decrease step.
+    /// The sign of the native step that posts the key: on an encoder whose
+    /// quadrature decoder the catalog locates, the sign of the encoder cycle
+    /// that decoder turns into the key's event; otherwise 1 for the dial's
+    /// increase step and -1 for its decrease step.
     pub direction: i8,
+}
+
+/// The decoder events one native encoder cycle posts through a quadrature
+/// decoder's permutation, transition and reset tables, as `[positive,
+/// negative]`. The positive cycle is phases 00, 01, 11, 10, 00 and the
+/// negative one its reverse; which of them a firmware calls an increase is
+/// the decoder's, never assumed.
+pub fn quadrature_cycle_events(
+    phase_map: &[u8; 4],
+    transitions: &[u8; 16],
+    reset: &[u32; 4],
+) -> Result<[Vec<u32>; 2], String> {
+    let index = |phase: u8| {
+        phase_map
+            .iter()
+            .position(|value| *value == phase)
+            .ok_or_else(|| "Decoder phase map is not a permutation".to_owned())
+    };
+    let emitted = |phases: [u8; 4]| -> Result<Vec<u32>, String> {
+        let mut old = index(0)?;
+        let mut latched = false;
+        let mut events = Vec::new();
+        for phase in phases {
+            let sample = index(phase)?;
+            if reset[sample] == 1 {
+                latched = false;
+            }
+            let event = u32::from(transitions[sample * 4 + old]);
+            if event != 0 && !latched {
+                events.push(event);
+                latched = true;
+            }
+            old = sample;
+        }
+        Ok(events)
+    };
+    Ok([emitted([1, 3, 2, 0])?, emitted([2, 3, 1, 0])?])
+}
+
+/// The encoder cycle sign that posts `name` through the quadrature decoder
+/// the catalog locates for it on `control`, when it locates one.
+fn decoded_cycle(
+    selection: &ResolvedSelection,
+    control: &str,
+    name: &str,
+) -> Result<Option<i8>, String> {
+    let located = locate(selection)?;
+    let Some(row) = located.controls.iter().find(|row| row.id == control) else {
+        return Ok(None);
+    };
+    let wires = row
+        .input
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .flat_map(|(_, wires)| wires);
+    let mut decoders = wires.filter_map(|wire| match &wire.kind {
+        WireKind::GpioQuadrature {
+            phase_map,
+            transitions,
+            reset,
+            event,
+            ..
+        } => Some((phase_map, transitions, reset, *event)),
+        _ => None,
+    });
+    let Some((phase_map, transitions, reset, event)) = decoders.next() else {
+        return Ok(None);
+    };
+    if decoders.next().is_some() {
+        return Err(format!("{name} has several quadrature decoders"));
+    }
+    let [positive, negative] = quadrature_cycle_events(phase_map, transitions, reset)?;
+    if positive == [event] && negative != [event] {
+        Ok(Some(1))
+    } else if negative == [event] && positive != [event] {
+        Ok(Some(-1))
+    } else {
+        Err(format!(
+            "{name}'s quadrature decoder posts it on no single encoder cycle"
+        ))
+    }
 }
 
 /// What counts a command dial's quadrature phases.
@@ -1532,6 +1616,11 @@ pub fn dial_step(selection: &ResolvedSelection, name: &str) -> Result<Option<Dia
                     }
                 }
             }
+        };
+        // A located decoder says which way the encoder turns for the key.
+        let direction = match &counter {
+            DialCounter::Encoder(_) => decoded_cycle(selection, id, name)?.unwrap_or(direction),
+            DialCounter::Countdown(_) => direction,
         };
         return Ok(Some(DialStep {
             control: id.clone(),
@@ -1676,6 +1765,51 @@ mod tests {
         assert_eq!(
             step("CMD2_L"),
             expect("front_command_dial", "controls-encoder-front", -1)
+        );
+    }
+
+    #[test]
+    fn xpro2_command_dial_steps_turn_the_way_their_decoders_post_them() {
+        // Both dials' decoders post event 2 on phase 0 to 1 and event 1 on
+        // phase 1 to 0, latched until pin A reads high.
+        let tables = (
+            [0, 1, 2, 3],
+            [0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 1, 1],
+        );
+        assert_eq!(
+            super::quadrature_cycle_events(&tables.0, &tables.1, &tables.2).unwrap(),
+            [vec![2], vec![1]]
+        );
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xpro2-511")
+            .unwrap();
+        let step = |name| super::dial_step(&selection, name).unwrap();
+        let expect = |control: &str, encoder: &str, direction| {
+            Some(super::DialStep {
+                control: control.into(),
+                counter: super::DialCounter::Encoder(encoder.into()),
+                direction,
+            })
+        };
+        // The rear dial posts CMD_RIGHT on event 2, the positive cycle.
+        assert_eq!(
+            step("CMD_RIGHT"),
+            expect("rear_command_dial", "controls-encoder-rear", 1)
+        );
+        assert_eq!(
+            step("CMD_LEFT"),
+            expect("rear_command_dial", "controls-encoder-rear", -1)
+        );
+        // The front dial posts CMD2_R on event 1, the negative cycle.
+        assert_eq!(
+            step("CMD2_R"),
+            expect("front_command_dial", "controls-encoder-front", -1)
+        );
+        assert_eq!(
+            step("CMD2_L"),
+            expect("front_command_dial", "controls-encoder-front", 1)
         );
     }
 

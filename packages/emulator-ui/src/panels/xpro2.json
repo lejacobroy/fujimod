@@ -16,7 +16,12 @@
         },
         { "kind": "control", "id": "shutter_button", "variant": "shutter", "caption": "SHUTTER" },
         { "kind": "control", "id": "movie_record_button", "variant": "key", "face": ["Fn"] },
-        { "kind": "control", "id": "front_command_dial", "variant": "key", "face": ["FRONT"] },
+        {
+          "kind": "control",
+          "id": "front_command_dial",
+          "variant": "ticks",
+          "caption": "FRONT DIAL"
+        },
         {
           "kind": "control",
           "id": "focus_mode_selector",
@@ -98,8 +103,8 @@
                 {
                   "kind": "control",
                   "id": "rear_command_dial",
-                  "variant": "key",
-                  "face": ["REAR"]
+                  "variant": "ticks",
+                  "caption": "REAR DIAL"
                 },
                 { "kind": "control", "id": "quick_menu_button", "variant": "key", "face": ["Q"] }
               ]

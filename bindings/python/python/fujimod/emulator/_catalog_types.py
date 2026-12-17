@@ -651,6 +651,7 @@ class BlockDeviceVariant35(TypedDict, total=False):
 
 class BlockDeviceVariant36(TypedDict, total=False):
     basis: Required[str]
+    cleaning: NotRequired[BlockSensorCleaning | None]
     model: Required[Literal["imaging_control"]]
     readout: NotRequired[BlockSensorReadout | None]
 
@@ -1106,6 +1107,11 @@ class BlockRegisterBlockJob(TypedDict, total=False):
     start: Required[HardwareRegisterIdleBits]
     status: NotRequired[HardwareRegisterIdleBits | None]
     stop: NotRequired[HardwareRegisterIdleBits | None]
+    ticks: Required[int]
+
+
+class BlockSensorCleaning(TypedDict, total=False):
+    basis: Required[str]
     ticks: Required[int]
 
 

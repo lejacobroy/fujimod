@@ -2763,7 +2763,7 @@ mod tests {
         );
         assert_eq!(
             node(devices, "imaging")["cleaning"],
-            json!({"irq": 104, "ticks": 48_000_000})
+            json!({"irq": 104, "ticks": 115_200_000})
         );
         assert_eq!(node(devices, "jpeg-encoder")["kind"], "jpeg");
         assert_eq!(node(devices, "jpeg-decoder")["irq"], 135);

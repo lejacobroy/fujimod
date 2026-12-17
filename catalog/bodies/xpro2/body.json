@@ -905,6 +905,18 @@
           "active_level": true
         }
       ]
+    },
+    {
+      "id": "power-switch-status",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "serial_status",
+          "block_id": "serial2",
+          "register": 96,
+          "mask": 1
+        }
+      ]
     }
   ]
 }

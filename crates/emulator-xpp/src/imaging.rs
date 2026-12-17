@@ -57,8 +57,10 @@
 //! (`picture_ev`), in place of the virtual scene.
 //!
 //! +0x000 bit 0 is a run bit that reads set: 0xc33ec8 clears it and waits
-//! for it to read set again (stopped). Other words read back their last
-//! write. With a frame sync ([`crate::sync`]) on the board, the frame
+//! for it to read set again (stopped). +0x3c0 bit 0 follows the same law:
+//! X-T20 2.11 0xc35b74 and X-Pro2 5.11 0xaf3ff0 write it 0, and 0xc35ba8 and
+//! 0xaf4020 read it until bit 0 is set; the X-Pro2 power-off path waits on it
+//! at 0x1583e28. Other words read back their last write. With a frame sync ([`crate::sync`]) on the board, the frame
 //! interrupt words +0x140/+0x144 belong to it instead.
 use fujimod_emulator_devices::{Cx, Device};
 use serde::{Deserialize, Serialize};
@@ -77,6 +79,8 @@ const BUSY: u32 = 1;
 const CHANNELS: std::ops::Range<u64> = 0x240..0x240 + 6 * CHANNEL;
 const CHANNEL: u64 = 0x40;
 const RUN: u64 = 0x04;
+/// Words whose bit 0 is a run bit that reads set (stopped).
+const STOPPED: [u64; 2] = [0x000, 0x3c0];
 /// Bytes of one register-bus frame.
 const FRAME_BYTES: usize = 8;
 /// Frames of one transmit (one per receive word).
@@ -501,7 +505,7 @@ impl Device for Control {
             return 0;
         }
         u64::from(match offset {
-            0 => self.word(0) | 1,
+            o if STOPPED.contains(&o) => self.word(o) | 1,
             o if self.readout.is_some_and(|r| o == r.offset + READOUT_STATUS) => {
                 self.readout_status
             }
@@ -812,6 +816,11 @@ mod tests {
         write(&mut control, &mut h, BASE, 0x10);
         assert_eq!(read(&mut control, &mut h, BASE), 0x11);
         assert_eq!(read(&mut control, &mut h, BASE + 0x50), 0);
+        // The power-off path clears +0x3c0 and waits for bit 0 to read set.
+        write(&mut control, &mut h, BASE + 0x3c0, 0);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3c0), 1);
+        write(&mut control, &mut h, BASE + 0x3c0, 0x20);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3c0), 0x21);
         h.ram_write(0x2000, &[0x7f]).unwrap();
         write(&mut control, &mut h, BASE + 0x20c, 0x2000);
         let mut cx = h.cx();

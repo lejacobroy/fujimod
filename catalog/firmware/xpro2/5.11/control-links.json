@@ -264,6 +264,22 @@
       "basis": "The kind_5 row's callback 0xb47588 returns one only when none of the four focus stick direction flags at 0xe87abc is set and the ADC channel 3 sample at 0xe87972 lies between the configuration u16 bounds at 0x37fe (lower) and 0x37fc (upper), read through 0xb94ac4; the band sits on the same resistor ladder as the selector, AF-L, Q, DISP/BACK, delete, playback and MENU/OK rows. The released-direction condition is expressed through the eight direction rows, which hold their pressed state exactly when one of the flags selects them."
     },
     {
+      "id": "row-32",
+      "target": {
+        "kind": "control",
+        "control_id": "power_switch"
+      },
+      "electrical": {
+        "kind": "serial_status",
+        "connection_id": "power-switch-status",
+        "endpoint": 2,
+        "register": 96,
+        "mask": 1,
+        "active_value": 0
+      },
+      "basis": "The kind_5 row's callback 0xb46af8 returns the inverse of bit 0 of the word at 0xe29a90, so the row reads active while that bit is clear. The word holds sub-CPU register 0x60: register-table row 5 (0xd7fc58 + 5 * 6, register 0x60, shift 0, eight bits), read through 0xb2dae0 by the startup reader 0xb480b8 and by the input poll 0xb48384. The poll rereads it whenever GPIO bank 0 pin 2 reads high and for eight polls after the pin falls (countdown 0xe87ad8); the pin reads high in the declared power-on GPIO words, so the register is read on every poll. The sub-CPU sits on serial port 2 (endpoint 2), as the body's sub-CPU declaration says. The declared power-on value 0x10 has bit 0 clear, which reads as ON. Rows 6 and 7 of the same table read bits 4 to 7 and bit 2 of register 0x60, and no row reads bit 0 alone; that the sub-CPU sets bit 0 while the switch is OFF follows from the callback and is not measured on a camera."
+    },
+    {
       "id": "row-54",
       "target": {
         "kind": "control",

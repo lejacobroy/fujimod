@@ -527,7 +527,11 @@ fn block_register_layouts(
                     size: block.size,
                 });
             }
-            BlockDevice::ImagingControl { readout, basis } => {
+            BlockDevice::ImagingControl {
+                readout,
+                cleaning,
+                basis,
+            } => {
                 maps.imaging_control = Some(ImagingControl {
                     base: block.base,
                     basis: basis.clone(),
@@ -537,6 +541,11 @@ fn block_register_layouts(
                         offset: readout.offset,
                         ticks: readout.ticks,
                         starts_on_frame: readout.starts_on_frame,
+                    }),
+                    cleaning: cleaning.as_ref().map(|cleaning| SensorCleaning {
+                        basis: cleaning.basis.clone(),
+                        irq_route: named_irq(block, "cleaning").unwrap_or_default() as u32,
+                        ticks: cleaning.ticks,
                     }),
                     size: block.size,
                 });
@@ -1741,6 +1750,9 @@ fn nodes(
                     "offset": r.offset, "irq": r.irq_route, "ticks": r.ticks,
                     "frame_period": readout_frames,
                 })),
+                "cleaning": control.cleaning.as_ref().map(|c| json!({
+                    "irq": c.irq_route, "ticks": c.ticks,
+                })),
                 "sensor_frame": reset.sensor_frame.as_ref().map(|frame| &frame.profile),
                 "tile_phase": reset.sensor_frame.as_ref().map(|frame| frame.tile_phase),
                 "sensor_image": inputs.sensor_image.map(|image| json!({
@@ -2686,6 +2698,10 @@ mod tests {
         assert_eq!(
             node(devices, "imaging")["readout"],
             json!({"offset": 0xc0, "irq": 98, "ticks": 2_605_440, "frame_period": 880_000})
+        );
+        assert_eq!(
+            node(devices, "imaging")["cleaning"],
+            json!({"irq": 104, "ticks": 48_000_000})
         );
         assert_eq!(node(devices, "jpeg-encoder")["kind"], "jpeg");
         assert_eq!(node(devices, "jpeg-decoder")["irq"], 135);

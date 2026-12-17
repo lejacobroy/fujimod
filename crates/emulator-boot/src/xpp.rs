@@ -1123,6 +1123,48 @@ fn serial_nodes(
     Ok(nodes)
 }
 
+/// Let the body's serial status connections drive their registers on the
+/// register-file peer behind the named serial controller, such as a switch the
+/// sub-CPU reports in one of its registers.
+fn declare_serial_status(nodes: &mut [Value], body: &Body, soc: &Soc) -> Result<(), String> {
+    let mut wired: BTreeMap<u64, BTreeSet<u8>> = BTreeMap::new();
+    for connection in &body.connections {
+        for signal in &connection.signals {
+            let ConnectionSignal::SerialStatus {
+                block_id, register, ..
+            } = signal
+            else {
+                continue;
+            };
+            let block = soc
+                .blocks
+                .iter()
+                .find(|block| block.id == *block_id)
+                .ok_or_else(|| {
+                    format!(
+                        "serial status connection {} names an absent SoC block: {block_id}",
+                        connection.id
+                    )
+                })?;
+            wired.entry(block.base).or_default().insert(*register);
+        }
+    }
+    for (base, registers) in wired {
+        let mut peers = nodes.iter_mut().filter(|node| {
+            node["model"]["kind"] == "serial-port"
+                && node["model"]["base"].as_u64() == Some(base)
+                && node["model"]["peer"]["kind"] == "registers"
+        });
+        let (Some(node), None) = (peers.next(), peers.next()) else {
+            return Err(format!(
+                "serial status registers at {base:#x} need one register-file peer"
+            ));
+        };
+        node["model"]["peer"]["status"] = json!(registers);
+    }
+    Ok(())
+}
+
 /// Whether an SD host's update port is one the device accepts: an aligned word
 /// between the reset word and the SDHCI bank that is not a vendor register.
 ///
@@ -1892,6 +1934,7 @@ pub fn assemble(resolved: &ResolvedConfiguration, inputs: &Inputs<'_>) -> Result
         &ram_banks(&selection.soc.memory_regions),
         inputs,
     )?;
+    declare_serial_status(&mut node_list, body, &selection.soc)?;
     // Command dials last: they take GPIO pads the bank node declares.
     node_list.extend(encoder_nodes(body, profile)?);
     let mut devices = json!({
@@ -2144,6 +2187,7 @@ mod tests {
             "metering_button",
             "movie_record_button",
             "playback_button",
+            "power_switch",
             "quick_menu_button",
             "rear_command_dial",
             "selector.down",
@@ -2203,9 +2247,63 @@ mod tests {
                 "dial_lock_release",
                 "diopter_adjustment_control",
                 "lens_release_button",
-                "power_switch",
             ])
         );
+    }
+
+    /// The sub-CPU reports the ON/OFF switch in bit 0 of its register 0x60,
+    /// which the firmware reads as ON while clear. The switch drives that bit
+    /// on the serial port's register-file peer, and only that bit.
+    #[test]
+    fn xpro2_power_switch_drives_the_sub_cpu_power_bit() {
+        use fujimod_emulator_devices::parts::switch_panel::{Signal, SwitchPanel};
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let assembly = assemble(
+            &resolved,
+            &Inputs {
+                starts: &starts(),
+                sub_cpu_registers: &[],
+                assets: &assets(),
+                sensor_image: None,
+            },
+        )
+        .unwrap();
+        let peers: Vec<(&str, &Value)> = assembly.devices["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|node| node["model"]["peer"]["status"].is_array())
+            .map(|node| (node["name"].as_str().unwrap(), &node["model"]))
+            .collect();
+        let [(name, model)] = peers.as_slice() else {
+            panic!("{peers:?}");
+        };
+        assert_eq!(model["base"], 0xfff2a000_u64);
+        assert_eq!(model["peer"]["status"], json!([0x60]));
+        let controls = xpro2_controls();
+        let status = |panel: &SwitchPanel| {
+            panel
+                .signals()
+                .unwrap()
+                .into_iter()
+                .filter_map(|signal| match signal {
+                    Signal::SerialStatus {
+                        node,
+                        route,
+                        register,
+                        mask,
+                        value,
+                    } => Some((node, route, register, mask, value)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let on = SwitchPanel::new(controls.wiring).unwrap();
+        assert_eq!(status(&on), [(name.to_string(), 0, 0x60, 1, 0)]);
+        let off = on.transition("power_switch", "OFF").unwrap();
+        assert_eq!(status(&off), [(name.to_string(), 0, 0x60, 1, 1)]);
+        let on = off.transition("power_switch", "ON").unwrap();
+        assert_eq!(status(&on), [(name.to_string(), 0, 0x60, 1, 0)]);
     }
 
     /// The X-Pro2 reads its sensitivity dial as table 0xd91850 at the ring's

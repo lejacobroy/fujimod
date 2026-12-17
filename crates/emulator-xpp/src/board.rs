@@ -92,6 +92,10 @@ pub enum Peer {
         /// Byte-frame registers when a battery gauge shares the controller.
         #[serde(default)]
         frames: Option<Vec<(u8, u16)>>,
+        /// Registers the outside world drives, such as a switch the peer
+        /// reports.
+        #[serde(default)]
+        status: Vec<u8>,
     },
     Frames {
         registers: Vec<(u8, u16)>,
@@ -1044,6 +1048,7 @@ pub fn build_at_epoch(
             )?,
             Model::SerialPort { base, peer } => {
                 let mut clock = None;
+                let mut status = Vec::new();
                 let peer = match peer {
                     Peer::None => serial::Peer::None,
                     Peer::Idle => serial::Peer::Idle,
@@ -1051,8 +1056,10 @@ pub fn build_at_epoch(
                         registers,
                         clock: c,
                         frames,
+                        status: s,
                     } => {
                         clock = c;
+                        status = s;
                         let mut values = vec![0; serial::PEER_REGISTERS];
                         for (register, value) in registers {
                             *values
@@ -1076,6 +1083,7 @@ pub fn build_at_epoch(
                 if let Some(clock) = clock {
                     port = port.with_clock(clock)?;
                 }
+                port = port.with_status(status)?;
                 devices.register(base, serial::REGISTERS, Box::new(port))?
             }
             Model::Adc {

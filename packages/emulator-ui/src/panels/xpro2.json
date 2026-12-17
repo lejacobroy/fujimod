@@ -15,6 +15,14 @@
           "caption": "EV"
         },
         { "kind": "control", "id": "shutter_button", "variant": "shutter", "caption": "SHUTTER" },
+        {
+          "kind": "control",
+          "id": "power_switch",
+          "variant": "segment",
+          "operation": "power",
+          "caption": "POWER",
+          "labels": { "ON": "ON", "OFF": "OFF" }
+        },
         { "kind": "control", "id": "movie_record_button", "variant": "key", "face": ["Fn"] },
         {
           "kind": "control",

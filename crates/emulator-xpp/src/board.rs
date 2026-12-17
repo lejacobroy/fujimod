@@ -396,6 +396,9 @@ pub enum Model {
         /// A sensor readout unit at one of the channel offsets.
         #[serde(default)]
         readout: Option<imaging::Readout>,
+        /// The sensor cleaning unit at +0x3c0.
+        #[serde(default)]
+        cleaning: Option<imaging::Cleaning>,
         /// Profile of the declared sensor frame the readout writes.
         #[serde(default)]
         sensor_frame: Option<String>,
@@ -1511,6 +1514,7 @@ pub fn build_at_epoch(
                 base,
                 hole,
                 readout,
+                cleaning,
                 sensor_frame,
                 tile_phase,
                 sensor_image,
@@ -1539,6 +1543,9 @@ pub fn build_at_epoch(
                         let mut control = imaging::Control::new(base)?;
                         if let Some(r) = readout {
                             control = control.with_readout(r)?;
+                        }
+                        if let Some(c) = cleaning {
+                            control = control.with_cleaning(c)?;
                         }
                         if let Some(profile) = sensor_frame {
                             let tile_phase =

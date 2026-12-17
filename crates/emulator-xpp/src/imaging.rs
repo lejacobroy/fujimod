@@ -60,7 +60,24 @@
 //! for it to read set again (stopped). +0x3c0 bit 0 follows the same law:
 //! X-T20 2.11 0xc35b74 and X-Pro2 5.11 0xaf3ff0 write it 0, and 0xc35ba8 and
 //! 0xaf4020 read it until bit 0 is set; the X-Pro2 power-off path waits on it
-//! at 0x1583e28. Other words read back their last write. With a frame sync ([`crate::sync`]) on the board, the frame
+//! at 0x1583e28.
+//!
+//! A sensor cleaning unit may be declared at +0x3c0 (X-Pro2 5.11 section 5
+//! 0xaf3ff0..0xaf46bc, the same words as X-T20 2.11 0xc35b74..0xc36208). The
+//! X-Pro2 power-off (0x16b4e10, message 0x156b) raises GPIO 10-0 and 10-1,
+//! hooks logical interrupt 0x29 (GIC 104, edge, table 0xe158dc), writes the
+//! vibration parameters (+0x3c8..+0x3dc, 0xaf4274), writes 1 to +0x3e4 and
+//! starts the unit with +0x3c4 bit 0 (0xaf4550). The completion handler
+//! 0x16b4df4 sends 0x156c, whose step 0x16b4d2c lowers the GPIOs, unhooks the
+//! interrupt and writes 1 to +0x3e8 and +0x3e4 before the power-off goes on;
+//! its only other way out is the 0x156d timeout (configuration 0x8dd3 = 20,
+//! 20 s). The parameter writer refuses while +0x3c4 bit 0 reads set
+//! (0xaf43e8) and nothing writes it 0 after a cleaning, so the unit clears it
+//! itself. The model: a start sets +0x3c4 bit 0 for the declared ticks; at the
+//! end that bit clears, completion status +0x3e4 bit 0 sets (the getter
+//! 0xaf4610 reads it; write 1 to clear) and the interrupt is high until the
+//! status is cleared. +0x3e8 reads back its last write. No vibration is
+//! modeled. Other words read back their last write. With a frame sync ([`crate::sync`]) on the board, the frame
 //! interrupt words +0x140/+0x144 belong to it instead.
 use fujimod_emulator_devices::{Cx, Device};
 use serde::{Deserialize, Serialize};
@@ -139,6 +156,17 @@ pub struct Readout {
     #[serde(default)]
     pub frame_period: Option<u64>,
 }
+/// A sensor cleaning unit: its interrupt line and the device ticks a
+/// cleaning takes.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cleaning {
+    pub irq: u32,
+    pub ticks: u64,
+}
+const CLEANING_RUN: u64 = 0x3c4;
+const CLEANING_STATUS: u64 = 0x3e4;
+const CLEANING_DONE: u32 = 1;
 const READ: u8 = 0x82;
 const BYTE_WRITES: [u8; 2] = [0x02, 0x03];
 const BYTE_READ: u8 = 0x83;
@@ -173,6 +201,10 @@ struct State {
     readout_due: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     readout_status: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleaning_due: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cleaning_status: u32,
 }
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -187,6 +219,9 @@ pub struct Control {
     readout: Option<Readout>,
     readout_due: Option<u64>,
     readout_status: u32,
+    cleaning: Option<Cleaning>,
+    cleaning_due: Option<u64>,
+    cleaning_status: u32,
     /// The readout writes the declared sensor frame, with this X-Trans site
     /// (line, sample) at its buffer origin.
     sensor_frame: Option<(u64, u64)>,
@@ -223,6 +258,9 @@ impl Control {
             readout: None,
             readout_due: None,
             readout_status: 0,
+            cleaning: None,
+            cleaning_due: None,
+            cleaning_status: 0,
             sensor_frame: None,
             readout_port: None,
             sensor_image: None,
@@ -242,6 +280,14 @@ impl Control {
             return Err("Invalid X-Processor Pro sensor readout unit".into());
         }
         self.readout = Some(readout);
+        Ok(self)
+    }
+    /// A sensor cleaning unit at +0x3c0.
+    pub fn with_cleaning(mut self, cleaning: Cleaning) -> Result<Self, String> {
+        if !(32..512).contains(&cleaning.irq) || cleaning.ticks == 0 {
+            return Err("Invalid X-Processor Pro sensor cleaning unit".into());
+        }
+        self.cleaning = Some(cleaning);
         Ok(self)
     }
     /// The readout writes the declared sensor frame named by `profile`, with
@@ -509,6 +555,7 @@ impl Device for Control {
             o if self.readout.is_some_and(|r| o == r.offset + READOUT_STATUS) => {
                 self.readout_status
             }
+            CLEANING_STATUS if self.cleaning.is_some() => self.cleaning_status,
             o if RECEIVE.contains(&o) => u32::from(self.received) * 0x101,
             o => self.word(o),
         })
@@ -538,6 +585,25 @@ impl Device for Control {
                 if self.readout_due.is_none() {
                     return cx.fail("Sensor readout deadline overflow");
                 }
+            }
+        }
+        if let Some(c) = self.cleaning {
+            match offset {
+                CLEANING_STATUS => {
+                    self.cleaning_status &= !value;
+                    if self.cleaning_status == 0 {
+                        cx.set_irq(c.irq, false);
+                    }
+                    return;
+                }
+                CLEANING_RUN if value & 1 == 0 => self.cleaning_due = None,
+                CLEANING_RUN if self.cleaning_due.is_none() => {
+                    self.cleaning_due = cx.now().checked_add(c.ticks);
+                    if self.cleaning_due.is_none() {
+                        return cx.fail("Sensor cleaning deadline overflow");
+                    }
+                }
+                _ => {}
             }
         }
         match offset {
@@ -573,6 +639,17 @@ impl Device for Control {
         }
     }
     fn advance(&mut self, cx: &mut Cx<'_>) {
+        if let Some(c) = self.cleaning
+            && self.cleaning_due.is_some_and(|at| at <= cx.now())
+        {
+            self.cleaning_due = None;
+            match self.word(CLEANING_RUN) & !1 {
+                0 => self.words.remove(&CLEANING_RUN),
+                rest => self.words.insert(CLEANING_RUN, rest),
+            };
+            self.cleaning_status |= CLEANING_DONE;
+            cx.set_irq(c.irq, true);
+        }
         let Some(r) = self.readout else { return };
         if self.readout_due.is_some_and(|at| at <= cx.now()) {
             self.readout_due = None;
@@ -586,7 +663,10 @@ impl Device for Control {
         }
     }
     fn next_deadline(&self, _now: u64) -> Option<u64> {
-        self.readout_due
+        match (self.readout_due, self.cleaning_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn save(&self) -> Value {
         serde_json::to_value(self.state()).unwrap_or(Value::Null)
@@ -639,6 +719,8 @@ impl Control {
             byte_chip: self.byte_chip.iter().map(|(k, v)| (*k, *v)).collect(),
             readout_due: self.readout_due,
             readout_status: self.readout_status,
+            cleaning_due: self.cleaning_due,
+            cleaning_status: self.cleaning_status,
         }
     }
     fn check(&self, state: &State) -> Result<(), String> {
@@ -653,6 +735,9 @@ impl Control {
                 .any(|((select, _), _)| *select > 0x1f)
             || self.readout.is_none() && (state.readout_due.is_some() || state.readout_status != 0)
             || state.readout_status & !READOUT_DONE != 0
+            || self.cleaning.is_none()
+                && (state.cleaning_due.is_some() || state.cleaning_status != 0)
+            || state.cleaning_status & !CLEANING_DONE != 0
         {
             return Err("Invalid imaging control checkpoint".into());
         }
@@ -665,6 +750,8 @@ impl Control {
         self.byte_chip = state.byte_chip.into_iter().collect();
         self.readout_due = state.readout_due;
         self.readout_status = state.readout_status;
+        self.cleaning_due = state.cleaning_due;
+        self.cleaning_status = state.cleaning_status;
         self.publish_integration();
         self.publish_readout_geometry();
     }
@@ -898,6 +985,53 @@ mod tests {
         other.restore(&saved).unwrap();
         assert_eq!(read(&mut other, &mut h, unit + 0x20), 1);
         assert!(Control::new(BASE).unwrap().restore(&saved).is_err());
+    }
+
+    #[test]
+    fn a_started_cleaning_finishes_once_and_its_status_clears_on_write() {
+        let cleaning = Cleaning {
+            irq: 104,
+            ticks: 10,
+        };
+        assert!(
+            Control::new(BASE)
+                .unwrap()
+                .with_cleaning(Cleaning {
+                    ticks: 0,
+                    ..cleaning
+                })
+                .is_err()
+        );
+        let mut control = Control::new(BASE).unwrap().with_cleaning(cleaning).unwrap();
+        let mut h = TestHost::new();
+        // The power-off clears the status, then starts the unit.
+        write(&mut control, &mut h, BASE + 0x3e4, 1);
+        write(&mut control, &mut h, BASE + 0x3c4, 1);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3c4), 1);
+        assert_eq!(control.next_deadline(0), Some(10));
+        advance(&mut control, &mut h, 9);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3e4), 0);
+        assert_ne!(h.levels.get(&(0, 104)), Some(&true));
+        advance(&mut control, &mut h, 10);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3e4), 1);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3c4), 0);
+        assert_eq!(h.levels.get(&(0, 104)), Some(&true));
+        assert_eq!(control.next_deadline(10), None);
+        let saved = control.save();
+        // The completion step writes +0x3e8 and +0x3e4.
+        write(&mut control, &mut h, BASE + 0x3e8, 1);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3e8), 1);
+        write(&mut control, &mut h, BASE + 0x3e4, 1);
+        assert_eq!(read(&mut control, &mut h, BASE + 0x3e4), 0);
+        assert_ne!(h.levels.get(&(0, 104)), Some(&true));
+        let mut other = Control::new(BASE).unwrap().with_cleaning(cleaning).unwrap();
+        other.restore(&saved).unwrap();
+        assert_eq!(read(&mut other, &mut h, BASE + 0x3e4), 1);
+        assert!(Control::new(BASE).unwrap().restore(&saved).is_err());
+        // Without a declared unit +0x3e4 is a plain word.
+        let mut plain = Control::new(BASE).unwrap();
+        write(&mut plain, &mut h, BASE + 0x3e4, 1);
+        assert_eq!(read(&mut plain, &mut h, BASE + 0x3e4), 1);
     }
 
     #[test]

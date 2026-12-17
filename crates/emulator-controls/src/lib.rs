@@ -578,6 +578,18 @@ pub fn connect(
     connect_with(session, selection, ticks_per_second, true)
 }
 
+/// Replace a provisional panel with the one the firmware's loaded
+/// configuration calibrates, keeping the host's positions and scheduled
+/// inputs. Refuses, leaving the provisional panel, before the firmware has
+/// loaded its configuration.
+pub fn connect_replacing(
+    session: &mut Session,
+    selection: &ResolvedSelection,
+    ticks_per_second: u64,
+) -> Result<Vec<Problem>, String> {
+    session.replace_controls(|session| connect(session, selection, ticks_per_second))
+}
+
 /// Install the catalog panel a loader start exposes before its firmware has
 /// loaded the configuration calibrated bands are checked against.
 pub fn connect_provisional(

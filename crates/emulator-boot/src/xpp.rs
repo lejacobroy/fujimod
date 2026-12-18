@@ -1244,6 +1244,21 @@ fn selected_sd_hosts<'a>(
     Ok(selected.into_values().collect())
 }
 
+/// The board node of SD host channel `channel`: `sd` for channel 0, `sd<n>` otherwise.
+fn sd_channel_node(channel: u64) -> String {
+    if channel == 0 {
+        "sd".into()
+    } else {
+        format!("sd{channel}")
+    }
+}
+
+/// The board node of the SD host that holds a slot's card; hosts sit at
+/// 0xfff92000 + 0x1000 * channel, which assembly checks.
+pub(crate) fn sd_node(slot: &SdSlotCard) -> String {
+    sd_channel_node(slot.host_base.wrapping_sub(0xfff92000) / 0x1000)
+}
+
 /// The GPIO input words with each declared card-detect pin at the level its
 /// slot's card presence gives.
 fn card_detect_levels<'a>(
@@ -1823,11 +1838,7 @@ fn nodes(
         if card.format.filesystem != "fat32" {
             return Err("the SD card input must be a FAT32 card".into());
         }
-        let name = if sd.reset_channel == 0 {
-            "sd".into()
-        } else {
-            format!("sd{}", sd.reset_channel)
-        };
+        let name = sd_channel_node(sd.reset_channel);
         node(
             name,
             json!({
@@ -2495,6 +2506,45 @@ mod tests {
         .unwrap();
         assert!(built.contacts["sd"].present());
         assert!(!built.contacts["sd1"].present());
+    }
+
+    #[test]
+    fn xpro2_slot_two_files_reach_the_second_sd_host() {
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let slots = &resolved.hardware_inputs().unwrap().sd_cards;
+        assert_eq!(sd_node(&slots[0]), "sd");
+        assert_eq!(sd_node(&slots[1]), "sd1");
+        let assembly = assemble(
+            &resolved,
+            &Inputs {
+                starts: &starts(),
+                sub_cpu_registers: &[],
+                assets: &assets(),
+                sensor_image: None,
+            },
+        )
+        .unwrap();
+        let spec: Spec = serde_json::from_value(assembly.devices).unwrap();
+        let flash = BTreeMap::from([(assembly.flash_asset.to_string(), vec![0xff; 0x1000])]);
+        let mut session = build(
+            assembly.execution,
+            spec,
+            &flash,
+            Mode::Strict,
+            fujimod_catalog_configuration::RunEngine::Unicorn,
+        )
+        .unwrap()
+        .into_session(json!({}))
+        .unwrap();
+        let file = (
+            "DCIM/100_FUJI/DSCF0001.JPG".to_string(),
+            b"slot two".to_vec(),
+        );
+        session
+            .install_card_files(&sd_node(&slots[1]), None, std::slice::from_ref(&file))
+            .unwrap();
+        assert_eq!(session.card_read("sd1", &file.0, None, 64).unwrap(), file.1);
+        assert!(session.card_read("sd", &file.0, None, 64).is_err());
     }
 
     #[test]

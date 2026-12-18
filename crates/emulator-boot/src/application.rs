@@ -198,8 +198,9 @@ pub struct Startup {
     pub quantum: Option<usize>,
     pub card_image: Option<PathBuf>,
     pub card_files: Vec<(String, crate::media::CardFile)>,
-    /// The run's card for SD slot 2, which fills the body's second SD host
-    /// (XP4); `None` leaves that slot as the catalog declares it.
+    /// The run's card for SD slot 2, which fills or empties the body's second
+    /// SD slot (XP4 and X-Processor Pro); `None` leaves that slot as the
+    /// catalog declares it.
     pub second_card: Option<crate::media::CardInsert>,
     /// Initial settings for the catalog profile or an XP4 plan’s NOR journal.
     pub camera_settings: BTreeMap<String, String>,
@@ -1023,12 +1024,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                 ..
             },
         ) => {
-            if startup.second_card.is_some() {
-                return Err(format!(
-                    "body {} has one SD card slot, not slot 2",
-                    body.body.id
-                ));
-            }
+            let resolved = &xpp_second_slot(resolved, startup.second_card.as_ref())?;
             if registers.len() != body.soc.processors.len() {
                 return Err(
                     "X-Processor Pro startup plan core count differs from the selected SoC".into(),
@@ -1441,6 +1437,48 @@ fn second_slot(
     Ok(())
 }
 
+/// The run's card for SD slot 2 sets whether an X-Processor Pro body's second
+/// slot holds its declared empty card, its contacts and its card-detect pin
+/// with it; without one the slot stays as the catalog declares it.
+fn xpp_second_slot(
+    resolved: &ResolvedConfiguration,
+    card: Option<&crate::media::CardInsert>,
+) -> Result<ResolvedConfiguration, String> {
+    let mut resolved = resolved.clone();
+    let Some(card) = card else {
+        return Ok(resolved);
+    };
+    if card.image.is_some() || !card.files.is_empty() || card.write_protected {
+        return Err(
+            "a card in SD slot 2 is an empty writable card on X-Processor Pro; images and files \
+             go in slot 1"
+                .into(),
+        );
+    }
+    let body = resolved.reference.body.id.clone();
+    let preset = resolved
+        .configuration
+        .preset
+        .as_mut()
+        .and_then(|preset| preset.power_on_inputs.as_mut());
+    let inputs = match preset {
+        Some(inputs) => inputs,
+        None => resolved
+            .reference
+            .body
+            .hardware
+            .as_mut()
+            .and_then(|hardware| hardware.reset_inputs.as_mut())
+            .ok_or_else(|| format!("body {body} declares no resting inputs"))?,
+    };
+    inputs
+        .sd_cards
+        .get_mut(1)
+        .ok_or_else(|| format!("body {body} has one SD card slot, not slot 2"))?
+        .present = card.present;
+    Ok(resolved)
+}
+
 /// A `--card-image` file and the medium read from it, before the caller's files were merged.
 struct CardImage {
     path: PathBuf,
@@ -1639,6 +1677,46 @@ mod tests {
             ..Default::default()
         };
         assert!(second_slot(&mut hosts(), "xt3", &protected).is_err());
+    }
+
+    #[test]
+    fn a_run_card_for_slot_two_sets_the_xpp_second_slot_only() {
+        let resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+        let slots = |resolved: &ResolvedConfiguration| {
+            resolved
+                .hardware_inputs()
+                .unwrap()
+                .sd_cards
+                .iter()
+                .map(|slot| slot.present)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            slots(&xpp_second_slot(&resolved, None).unwrap()),
+            [true, true]
+        );
+        let empty = crate::media::CardInsert {
+            present: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            slots(&xpp_second_slot(&resolved, Some(&empty)).unwrap()),
+            [true, false]
+        );
+        let image = crate::media::CardInsert {
+            image: Some("card.img".into()),
+            ..Default::default()
+        };
+        assert!(
+            xpp_second_slot(&resolved, Some(&image))
+                .unwrap_err()
+                .contains("images and files go in slot 1")
+        );
+        let xt20 = ResolvedConfiguration::bundled("xt20-211").unwrap();
+        assert_eq!(
+            xpp_second_slot(&xt20, Some(&empty)).unwrap_err(),
+            "body xt20 has one SD card slot, not slot 2"
+        );
     }
 
     #[test]

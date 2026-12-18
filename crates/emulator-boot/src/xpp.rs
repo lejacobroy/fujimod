@@ -16,7 +16,7 @@ use fujimod_catalog::{
 };
 use fujimod_catalog_configuration::RunInstructionRate;
 use fujimod_catalog_resolution::ResolvedConfiguration;
-use fujimod_catalog_run_inputs::hardware_inputs::{HardwareReset, SdCardInput, SdSlotCard};
+use fujimod_catalog_run_inputs::hardware_inputs::{HardwareReset, SdCardDetect, SdSlotCard};
 use fujimod_emulator::board::factory;
 use fujimod_emulator_cpu::Register;
 use serde_json::{Value, json};
@@ -1192,7 +1192,7 @@ fn valid_sd_update_offset(register_offset: u64, update_offset: u64) -> bool {
 fn selected_sd_hosts<'a>(
     hosts: &'a [XppSdHost],
     slots: &'a [SdSlotCard],
-) -> Result<Vec<(&'a XppSdHost, &'a SdCardInput)>, String> {
+) -> Result<Vec<(&'a XppSdHost, &'a SdSlotCard)>, String> {
     let mut hosts_by_base = BTreeMap::new();
     let mut reset_channels = BTreeSet::new();
     for host in hosts {
@@ -1231,10 +1231,7 @@ fn selected_sd_hosts<'a>(
                 slot.host_base
             )
         })?;
-        if selected
-            .insert(host.reset_channel, (*host, &slot.card))
-            .is_some()
-        {
+        if selected.insert(host.reset_channel, (*host, slot)).is_some() {
             return Err(format!(
                 "Duplicate SD card input for host at {:#x}",
                 slot.host_base
@@ -1245,6 +1242,40 @@ fn selected_sd_hosts<'a>(
         return Err("Missing SD card input for the primary X-Processor Pro SD host".into());
     }
     Ok(selected.into_values().collect())
+}
+
+/// The GPIO input words with each declared card-detect pin at the level its
+/// slot's card presence gives.
+fn card_detect_levels<'a>(
+    levels: &[u64],
+    detects: impl IntoIterator<Item = (&'a SdCardDetect, bool)>,
+) -> Result<Vec<u64>, String> {
+    let mut levels = levels.to_vec();
+    let mut pins = BTreeSet::new();
+    for (detect, present) in detects {
+        let word = levels
+            .get_mut(usize::from(detect.port))
+            .filter(|_| detect.pin < 16)
+            .ok_or_else(|| {
+                format!(
+                    "SD card-detect pin {}-{} is outside the GPIO input words",
+                    detect.port, detect.pin
+                )
+            })?;
+        if !pins.insert((detect.port, detect.pin)) {
+            return Err(format!(
+                "SD card-detect pin {}-{} serves two slots",
+                detect.port, detect.pin
+            ));
+        }
+        let bit = 1 << detect.pin;
+        if present == detect.present_level {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
+    Ok(levels)
 }
 
 /// Graph nodes for the declared X-Processor Pro register maps and body inputs,
@@ -1319,11 +1350,17 @@ fn nodes(
             }),
         );
     }
+    let detected = sd_hosts
+        .iter()
+        .filter_map(|(_, slot)| slot.detect.as_ref().map(|detect| (detect, slot.present)));
     if let (Some(gpio), Some(levels)) = (&maps.gpio, &reset.gpio_input) {
+        let levels = card_detect_levels(&levels.levels, detected)?;
         node(
             "gpio".into(),
-            json!({ "kind": "gpio", "base": gpio.base, "options": { "input_levels": levels.levels } }),
+            json!({ "kind": "gpio", "base": gpio.base, "options": { "input_levels": levels } }),
         );
+    } else if detected.count() != 0 {
+        return Err("an SD card-detect switch requires the GPIO bank".into());
     }
     if let Some(clocks) = &maps.pll_clocks {
         node(
@@ -1781,7 +1818,8 @@ fn nodes(
             }),
         );
     }
-    for (sd, card) in sd_hosts {
+    for (sd, slot) in sd_hosts {
+        let card = &slot.card;
         if card.format.filesystem != "fat32" {
             return Err("the SD card input must be a FAT32 card".into());
         }
@@ -1807,6 +1845,7 @@ fn nodes(
                     "label": card.format.label,
                 },
                 "files": {}, "irq": sd.irq_route, "reset_channel": sd.reset_channel,
+                "card_absent": !slot.present,
             }),
         );
     }
@@ -2405,6 +2444,89 @@ mod tests {
                 );
                 panel = next;
             }
+        }
+    }
+
+    #[test]
+    fn an_empty_xpro2_slot_two_opens_its_contacts_and_raises_its_card_detect_pin() {
+        let assembled = |present: bool| {
+            let mut resolved = ResolvedConfiguration::bundled("xpro2-511").unwrap();
+            let reset = resolved
+                .reference
+                .body
+                .hardware
+                .as_mut()
+                .and_then(|hardware| hardware.reset_inputs.as_mut())
+                .unwrap();
+            reset.sd_cards[1].present = present;
+            assemble(
+                &resolved,
+                &Inputs {
+                    starts: &starts(),
+                    sub_cpu_registers: &[],
+                    assets: &assets(),
+                    sensor_image: None,
+                },
+            )
+            .unwrap()
+        };
+        let full = assembled(true);
+        assert_eq!(
+            node(&full.devices, "gpio")["options"]["input_levels"][10],
+            0x280
+        );
+        assert_eq!(node(&full.devices, "sd1")["card_absent"], false);
+        let empty = assembled(false);
+        assert_eq!(
+            node(&empty.devices, "gpio")["options"]["input_levels"][10],
+            0x380
+        );
+        assert_eq!(node(&empty.devices, "sd")["card_absent"], false);
+        assert_eq!(node(&empty.devices, "sd1")["card_absent"], true);
+        let spec: Spec = serde_json::from_value(empty.devices).unwrap();
+        let flash = BTreeMap::from([(empty.flash_asset.to_string(), vec![0xff; 0x1000])]);
+        let built = build(
+            empty.execution,
+            spec,
+            &flash,
+            Mode::Strict,
+            fujimod_catalog_configuration::RunEngine::Unicorn,
+        )
+        .unwrap();
+        assert!(built.contacts["sd"].present());
+        assert!(!built.contacts["sd1"].present());
+    }
+
+    #[test]
+    fn card_detect_pins_follow_presence_once_each() {
+        let detect = |port, pin, present_level| SdCardDetect {
+            basis: String::new(),
+            port,
+            pin,
+            present_level,
+        };
+        let low = detect(1, 4, false);
+        let high = detect(1, 8, true);
+        assert_eq!(
+            card_detect_levels(&[0, 0x0110], [(&low, false), (&high, false)]).unwrap(),
+            [0, 0x0010]
+        );
+        assert_eq!(
+            card_detect_levels(&[0, 0], [(&low, true), (&high, true)]).unwrap(),
+            [0, 0x0100]
+        );
+        assert_eq!(
+            card_detect_levels(&[0, 0], [(&low, true), (&low, false)]).unwrap_err(),
+            "SD card-detect pin 1-4 serves two slots"
+        );
+        for outside in [detect(2, 0, false), detect(1, 16, false)] {
+            assert_eq!(
+                card_detect_levels(&[0, 0], [(&outside, true)]).unwrap_err(),
+                format!(
+                    "SD card-detect pin {}-{} is outside the GPIO input words",
+                    outside.port, outside.pin
+                )
+            );
         }
     }
 

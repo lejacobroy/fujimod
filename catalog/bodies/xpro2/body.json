@@ -134,7 +134,7 @@
         }
       },
       "gpio_input": {
-        "basis": "Declared GPIO levels from the X-Pro2 research profiles in FujiMod PR #429, which match the words measured on the X-T20 2.11 except in banks 10, 13 and 14. The X-Pro2 5.11 scanner rows of kind 2 read a pressed key as a low pin, and six of them read pressed in those words: AE-LOCK bank 1 bit 7 (row 8), the metering button's AE bank 1 bit 8 (row 7), CMD2_PUSH bank 2 bit 2 (row 94), FUNCTION2 bank 2 bit 4 (row 93), and the viewfinder lever's ND bank 7 bit 3 (row 96) and EVF_OVF bank 7 bit 4 (row 95). They are declared released (pin high), as the X-T2 4.41 body does for its borrowed AE-LOCK, CMD2_PUSH and FUNCTION2 pins; with both lever pins low the lever had no position at power-on and the control panel could not start. The low LENS_DET (bank 0 bit 11) and card-detect pins of both slots (bank 10 bits 4 and 8) are kept: a lens and two cards are attached. Physical power-on levels are not measured on an X-Pro2.",
+        "basis": "Declared GPIO levels from the X-Pro2 research profiles in FujiMod PR #429, which match the words measured on the X-T20 2.11 except in banks 10, 13 and 14. The X-Pro2 5.11 scanner rows of kind 2 read a pressed key as a low pin, and six of them read pressed in those words: AE-LOCK bank 1 bit 7 (row 8), the metering button's AE bank 1 bit 8 (row 7), CMD2_PUSH bank 2 bit 2 (row 94), FUNCTION2 bank 2 bit 4 (row 93), and the viewfinder lever's ND bank 7 bit 3 (row 96) and EVF_OVF bank 7 bit 4 (row 95). They are declared released (pin high), as the X-T2 4.41 body does for its borrowed AE-LOCK, CMD2_PUSH and FUNCTION2 pins; with both lever pins low the lever had no position at power-on and the control panel could not start. The low LENS_DET (bank 0 bit 11) is kept: a lens is attached. The card-detect pins of both slots (bank 10 bits 4 and 8) follow the SD card inputs' presence; both resting cards hold them low. Physical power-on levels are not measured on an X-Pro2.",
         "levels": [
           58615,
           4500,
@@ -178,7 +178,13 @@
             "rca": 1,
             "sectors": 16777216
           },
-          "host_base": 4294516736
+          "host_base": 4294516736,
+          "detect": {
+            "basis": "X-Pro2 5.11 control-ids row 2 reads slot 1's card-detect switch: scanner physical key 11, kind 2 (pressed low), selector 0xa0004 (bank 10 bit 4), event 13 (CARD), the X-T20 2.11 CARD_DET pin. A card in the slot holds it low.",
+            "port": 10,
+            "pin": 4,
+            "present_level": false
+          }
         },
         {
           "card": {
@@ -193,7 +199,13 @@
             "rca": 1,
             "sectors": 16777216
           },
-          "host_base": 4294520832
+          "host_base": 4294520832,
+          "detect": {
+            "basis": "X-Pro2 5.11 control-ids row 3 reads slot 2's card-detect switch: scanner physical key 12, kind 2 (pressed low), selector 0xa0008 (bank 10 bit 8), event 14, as on the X-T2 4.41. A card in the slot holds it low. In the emulator, with this pin high the REC screen draws only the slot 1 card icon; with it low it draws icons 1 and 2. Not measured on an X-Pro2.",
+            "port": 10,
+            "pin": 8,
+            "present_level": false
+          }
         }
       ],
       "idle_serial_ports": [
@@ -660,6 +672,10 @@
     {
       "kind": "card",
       "resource": "sd"
+    },
+    {
+      "kind": "card",
+      "resource": "sd1"
     },
     {
       "kind": "flash",

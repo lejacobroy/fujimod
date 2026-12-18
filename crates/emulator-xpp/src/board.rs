@@ -244,6 +244,9 @@ pub enum Model {
         /// Reset-gate channel of this slot; requires a reset-gates node.
         #[serde(default)]
         reset_channel: Option<usize>,
+        /// The slot is empty at power-on: its contacts start open.
+        #[serde(default)]
+        card_absent: bool,
     },
     Sdio {
         options: sd::Options,
@@ -975,6 +978,7 @@ pub fn build_at_epoch(
                 files,
                 irq,
                 reset_channel,
+                card_absent,
             } => {
                 let files = files
                     .into_iter()
@@ -986,8 +990,10 @@ pub fn build_at_epoch(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let card = fujimod_emulator_storage::fat::format(&format, &files)?;
-                let contacts =
-                    fujimod_emulator_devices::parts::card_contacts::Contacts::new(true, false);
+                let contacts = fujimod_emulator_devices::parts::card_contacts::Contacts::new(
+                    !card_absent,
+                    false,
+                );
                 let base = options.base;
                 card_contacts.insert(node.name.clone(), contacts.clone());
                 let mut model = sd::Controller::new(

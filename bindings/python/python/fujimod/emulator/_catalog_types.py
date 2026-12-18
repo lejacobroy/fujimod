@@ -6233,6 +6233,13 @@ class ResetRtc(TypedDict, total=False):
     valid_mask: Required[int]
 
 
+class ResetSdCardDetect(TypedDict, total=False):
+    basis: Required[str]
+    pin: Required[int]
+    port: Required[int]
+    present_level: Required[bool]
+
+
 class ResetSdCardFormat(TypedDict, total=False):
     filesystem: Required[str]
     label: Required[str]
@@ -6250,6 +6257,7 @@ class ResetSdCardInput(TypedDict, total=False):
 
 class ResetSdSlotCard(TypedDict, total=False):
     card: Required[ResetSdCardInput]
+    detect: NotRequired[ResetSdCardDetect | None]
     host_base: Required[int]
     present: NotRequired[bool]
 

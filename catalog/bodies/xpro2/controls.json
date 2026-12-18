@@ -45,6 +45,13 @@
   },
   "analog_levels": 1024,
   "boot": {
+    "firmware_update": {
+      "hold": [
+        {
+          "id": "disp_back_button"
+        }
+      ]
+    },
     "service": {
       "usb": true,
       "hold": [

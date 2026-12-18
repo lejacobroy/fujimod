@@ -1025,6 +1025,21 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
             },
         ) => {
             let resolved = &xpp_second_slot(resolved, startup.second_card.as_ref())?;
+            let second_medium = startup
+                .second_card
+                .as_ref()
+                .filter(|card| card.image.is_some() || !card.files.is_empty())
+                .map(|card| {
+                    Ok::<_, String>(SecondMedium {
+                        image: card
+                            .image
+                            .as_deref()
+                            .map(crate::media::read_image)
+                            .transpose()?,
+                        files: crate::media::read_files(&card.files)?,
+                    })
+                })
+                .transpose()?;
             if registers.len() != body.soc.processors.len() {
                 return Err(
                     "X-Processor Pro startup plan core count differs from the selected SoC".into(),
@@ -1049,6 +1064,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                 flash: flash.ok_or("X-Processor Pro requires flash backing")?,
                 card_files: files.into_iter().collect(),
                 card: card_image.as_ref().map(|image| image.original.clone()),
+                second_medium,
                 mode,
                 engine,
                 quantum,
@@ -1122,9 +1138,18 @@ struct XppInputs {
     flash: Vec<u8>,
     card_files: Vec<(String, Vec<u8>)>,
     card: Option<fujimod_emulator_devices::parts::sd_card::Card>,
+    /// The image and files of the run's card for SD slot 2.
+    second_medium: Option<SecondMedium>,
     mode: Mode,
     engine: RunEngine,
     quantum: usize,
+}
+
+/// A run's SD slot 2 card contents: an image opened read-only, the files merged into it
+/// (or into the slot's declared empty card without one).
+struct SecondMedium {
+    image: Option<fujimod_emulator_devices::parts::sd_card::Card>,
+    files: Vec<(String, Vec<u8>)>,
 }
 
 struct XppRestart {
@@ -1211,6 +1236,13 @@ fn xpp_session(
             .cloned()
             .ok_or("board has no modeled SD card slot")?;
         session.install_card_files(&slot, Some(image.clone()), &inputs.card_files)?;
+    }
+    if let Some(medium) = &inputs.second_medium {
+        let slot = resolved
+            .hardware_inputs()
+            .and_then(|reset| reset.sd_cards.get(1))
+            .ok_or("the run's SD slot 2 card needs the body's second SD card input")?;
+        session.install_card_files(&xpp::sd_node(slot), medium.image.clone(), &medium.files)?;
     }
     if let Some(supply) = &resolved.reference.body.power_supply
         && !resolved.reference.body.durable_media.is_empty()
@@ -1438,8 +1470,9 @@ fn second_slot(
 }
 
 /// The run's card for SD slot 2 sets whether an X-Processor Pro body's second
-/// slot holds its declared empty card, its contacts and its card-detect pin
-/// with it; without one the slot stays as the catalog declares it.
+/// slot holds a card, its contacts and its card-detect pin with it; without
+/// one the slot stays as the catalog declares it. Its image and files are
+/// installed once the board is built.
 fn xpp_second_slot(
     resolved: &ResolvedConfiguration,
     card: Option<&crate::media::CardInsert>,
@@ -1448,12 +1481,11 @@ fn xpp_second_slot(
     let Some(card) = card else {
         return Ok(resolved);
     };
-    if card.image.is_some() || !card.files.is_empty() || card.write_protected {
-        return Err(
-            "a card in SD slot 2 is an empty writable card on X-Processor Pro; images and files \
-             go in slot 1"
-                .into(),
-        );
+    if card.write_protected {
+        return Err("a card in SD slot 2 is writable on X-Processor Pro".into());
+    }
+    if !card.present && (card.image.is_some() || !card.files.is_empty()) {
+        return Err("an empty SD slot 2 holds no image or files".into());
     }
     let body = resolved.reference.body.id.clone();
     let preset = resolved
@@ -1703,14 +1735,22 @@ mod tests {
             slots(&xpp_second_slot(&resolved, Some(&empty)).unwrap()),
             [true, false]
         );
-        let image = crate::media::CardInsert {
+        let protected = crate::media::CardInsert {
+            write_protected: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            xpp_second_slot(&resolved, Some(&protected)).unwrap_err(),
+            "a card in SD slot 2 is writable on X-Processor Pro"
+        );
+        let absent_image = crate::media::CardInsert {
+            present: false,
             image: Some("card.img".into()),
             ..Default::default()
         };
-        assert!(
-            xpp_second_slot(&resolved, Some(&image))
-                .unwrap_err()
-                .contains("images and files go in slot 1")
+        assert_eq!(
+            xpp_second_slot(&resolved, Some(&absent_image)).unwrap_err(),
+            "an empty SD slot 2 holds no image or files"
         );
         let xt20 = ResolvedConfiguration::bundled("xt20-211").unwrap();
         assert_eq!(

@@ -64,13 +64,17 @@ async fn run() -> Result<(), Failure> {
     };
     let execute = flag("--execute");
     let allowed = flag("--allow-ram-gate-write");
-    let mut option = |name: &str| -> Option<String> {
+    let mut option = |name: &str| -> Option<Result<String, String>> {
         let at = args.iter().position(|a| a == name)?;
         args.remove(at);
-        (at < args.len()).then(|| args.remove(at))
+        Some(if at < args.len() {
+            Ok(args.remove(at))
+        } else {
+            Err(format!("{name} needs a value"))
+        })
     };
-    let only = option("--only");
-    let group = option("--group");
+    let only = option("--only").transpose()?;
+    let group = option("--group").transpose()?;
     let [facts_path, ranges_path, output] = args.as_slice() else {
         return Err("usage: service_capture_run FACTS.json RANGES.json OUTPUT_DIRECTORY [--only NAME,..|--group runtime|image] [--execute --allow-ram-gate-write]".into());
     };
@@ -107,6 +111,17 @@ async fn run() -> Result<(), Failure> {
     }
     if !execute {
         return Ok(());
+    }
+    // The only write this tool may make is the RAM read gate, byte 0xF7 set to 1. The facts
+    // file names it, so pin it here: an edited facts file must not aim the write elsewhere.
+    if !facts
+        .read_gate
+        .as_ref()
+        .is_some_and(|g| g.offset == 0xF7 && g.enabled_value == 1 && g.ram_only)
+    {
+        return Err(
+            "The facts' read gate is not the RAM byte 0xF7 = 1 this tool is limited to".into(),
+        );
     }
     if !allowed {
         return Err("--execute also needs --allow-ram-gate-write: the run writes configuration RAM byte 0xF7 (RAM only, cleared by removing the battery)".into());
@@ -145,6 +160,10 @@ async fn run() -> Result<(), Failure> {
         vendor_id: device.vendor_id(),
         product_id: device.product_id(),
     };
+    println!(
+        "To leave service mode, remove the battery. Never use the OFF switch: shutting down in \
+         service mode can factory-reset the camera."
+    );
     let output = PathBuf::from(output);
     fs::create_dir(&output)?;
     let connection = Connection::open(

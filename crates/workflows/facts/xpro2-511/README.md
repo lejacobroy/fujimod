@@ -48,7 +48,7 @@ $R $F/service-capture.generated.json $F/service-capture-ranges.generated.json \
 ```
 
 `--group runtime` reads the configuration mirror and the zero-filled data of every
-loaded image (13 MB: where state words, slots and callback tables live). `--group
+loaded image (16.5 MB: where state words, slots and callback tables live). `--group
 image` reads the loaded images themselves (23 MB), which the update already
 contains: it is only worth it to see what the running camera changed. `--only
 bss-5,configuration-mirror` picks ranges by name. Each range goes to `NAME.bin`;
@@ -62,7 +62,7 @@ Exit from service mode is only by battery removal.
 
 Established from the update (the generator refuses if an anchor's instructions
 differ): the configuration reader `0xb94684` loads the mirror pointer from
-`0xea7eb8`; the mirror is `0x2668000`, `0xd0000` bytes, stored by `0xb94e0c`; the
+`0xea7eb8`; the mirror is `0x2668000`, `0x420000` bytes (the routine at `0xb94e0c` stores it and then clears that many bytes; the configuration capacity your camera reported in its log is the same); the
 CMD dispatcher `0xadf3c8` refuses while configuration byte `0xF7` is 0 and calls
 through the slots `0xe82144` and `0xe82140`. Every range lies inside an image,
 its zero-filled data or the mirror, all memory the firmware owns after boot.

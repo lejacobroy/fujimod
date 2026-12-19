@@ -103,7 +103,12 @@ def verify_anchors(image: Image, anchors: dict) -> None:
 
 
 def mirror_extent(image: Image, anchors: dict) -> tuple[int, int]:
-    """The configuration mirror's address and size, from the routine that allocates it."""
+    """The configuration mirror's address and size, from the routine that allocates it.
+
+    The routine stores the mirror's address in the pointer word, then clears the whole
+    mirror: `ldr r0,[pointer]`, `mov r1,#0`, `mov r2,#SIZE`, call.
+    The `mov r1,#0xd0000` earlier in the routine is an argument to another call, not the size.
+    """
     start = anchors["configuration_mirror_initializer"]
     pointer = anchors["configuration_pointer_word"]
     word = image.word
@@ -117,9 +122,16 @@ def mirror_extent(image: Image, anchors: dict) -> tuple[int, int]:
     )
     low = immediate(word(start + 0x14))
     address = halves(word(start + 0x18)) << 16 | low
-    size_word = word(start + 0x20)
-    require(size_word & 0xFFFFF000 == 0xE3A01000, "the mirror size")
-    return address, immediate(size_word)
+    clear = start + 0x80  # reload the pointer, then clear the mirror
+    require(
+        word(clear) == movw(3, pointer & 0xFFFF)
+        and word(clear + 4) == movt(3, pointer >> 16)
+        and word(clear + 8) == 0xE5930000  # ldr r0, [r3]
+        and word(clear + 12) == 0xE3A01000  # mov r1, #0
+        and word(clear + 16) & 0xFFFFF000 == 0xE3A02000,  # mov r2, #SIZE
+        "the call that clears the configuration mirror",
+    )
+    return address, immediate(word(clear + 16))
 
 
 def extents(image: Image) -> list[dict]:

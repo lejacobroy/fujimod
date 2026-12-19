@@ -1378,6 +1378,10 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let stubbed = stubs.iter().map(|stub| stub.address).collect::<Vec<_>>();
     let boot::application::Board::Shared(session) = &mut started.board;
+    // Keys held from power-on read their ADC bands from the flash's
+    // configuration until the firmware has copied it.
+    let installed =
+        fujimod_emulator_controls::installed_configuration(session, &resolved.reference);
     for change in &options.scene_start {
         session.change_scene(change)?;
     }
@@ -1434,7 +1438,13 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
                 next_key = Some(at);
                 break;
             }
-            board.board.key_input(wire, *pressed)?;
+            board.board.key_input_installed(
+                wire,
+                *pressed,
+                installed
+                    .as_ref()
+                    .map(|bytes| bytes as &dyn fujimod_emulator_controls::Calibration),
+            )?;
             keys.pop_front();
         }
         let mut next_picture = None;

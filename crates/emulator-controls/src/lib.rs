@@ -176,7 +176,9 @@ impl Checks<'_> {
                 }
             }
         }
-        if !tags.is_empty() && (self.calibration.is_none() || self.location.is_none()) {
+        if !tags.is_empty()
+            && (self.provisional || self.calibration.is_none() || self.location.is_none())
+        {
             if !self.provisional {
                 return Err("Calibrated input has no checked loaded-calibration location".into());
             }
@@ -269,13 +271,16 @@ pub fn compile(
 /// Compile a loader start's panel before the firmware has loaded the
 /// configuration its ADC bands are checked against. Calibrated bands keep
 /// their scanner checks and omit only the loaded-bound checks; the REC panel
-/// replaces this one once the configuration exists.
+/// replaces this one once the configuration exists. With `installed`, the
+/// configuration as the flash holds it before the firmware copies it, the
+/// panel also offers the calibrated controls, at the levels it gives.
 pub fn compile_provisional(
     located: &Located,
     definition: &Value,
+    installed: Option<&dyn Calibration>,
     ticks_per_second: u64,
 ) -> Result<Controls, String> {
-    compile_with(located, definition, None, ticks_per_second, true)
+    compile_with(located, definition, installed, ticks_per_second, true)
 }
 
 fn compile_with(
@@ -600,6 +605,30 @@ pub fn connect_provisional(
     connect_with(session, selection, ticks_per_second, false)
 }
 
+/// The configuration block as the installed flash holds it, for a firmware
+/// that loads the block by copying a window of its flash (X-Processor Pro):
+/// the firmware's copy holds the same bytes, so its ADC bands are known from
+/// power-on. None when the firmware declares no such window, or unless
+/// exactly one flash medium of the board answers host reads.
+pub fn installed_configuration(
+    session: &Session,
+    selection: &ResolvedSelection,
+) -> Option<Vec<u8>> {
+    use fujimod_emulator_devices::capability::FlashStore;
+    let window = selection.settings.as_ref()?.configuration.as_ref()?;
+    let bytes = usize::try_from(window.bytes).ok()?;
+    let mut answers = session.nodes.values().filter_map(|&node| {
+        session
+            .board
+            .inspect_capability::<dyn FlashStore, _>(node, |medium| {
+                medium.installed(window.flash_offset, bytes)
+            })
+            .ok()
+    });
+    let installed = answers.next()?;
+    answers.next().is_none().then_some(installed)
+}
+
 fn connect_with(
     session: &mut Session,
     selection: &ResolvedSelection,
@@ -624,7 +653,15 @@ fn connect_with(
             ticks_per_second,
         )?
     } else {
-        compile_provisional(&located, &session.definition, ticks_per_second)?
+        let installed = installed_configuration(session, selection);
+        compile_provisional(
+            &located,
+            &session.definition,
+            installed
+                .as_ref()
+                .map(|calibration| calibration as &dyn Calibration),
+            ticks_per_second,
+        )?
     };
     session.configure_controls(controls.wiring)?;
     if let Err(error) = session.configure_contact_driver(controls.confirmation) {
@@ -781,6 +818,94 @@ mod tests {
             (0x1000 + 21, &[1u8][..])
         );
         assert_eq!(pressed.ready.len(), 3);
+    }
+
+    #[test]
+    fn an_installed_configuration_offers_calibrated_buttons_before_the_firmware_loads_it() {
+        let configuration = |lower, upper| WireKind::Adc {
+            channel: 2,
+            intervals: vec![AdcInterval::ConfigurationU16 {
+                lower,
+                upper,
+                when: None,
+                unless: Vec::new(),
+            }],
+            expected_result: Some(1),
+        };
+        let located = Located {
+            controls: vec![
+                button("up", "UP", configuration(0x10, 0x12), 0),
+                button("down", "DOWN", configuration(0x14, 0x16), 1),
+            ],
+            scanner_stable_offset: Some(21),
+            calibration: Some(
+                fujimod_catalog_controls::facts::ConfigurationLocation::Pointer { address: 0x8000 },
+            ),
+            analog_levels: 1024,
+        };
+        let definition = json!({
+            "devices": {"nodes": [
+                {"name": "gpio", "model": {"kind": "gpio", "options": {"input_levels": [0, 0xffff]}}},
+                {"name": "adc", "model": {"kind": "adc", "options": {"samples": [0, 0, 1023, 0]}}},
+            ]},
+            "execution": {"mappings": [], "ram": [{"base": 0, "size": 0x10000}]},
+        });
+        let mut installed = vec![0u8; 0x20];
+        for (offset, value) in [(0x10, 100), (0x12, 199), (0x14, 300), (0x16, 399)] {
+            installed[offset..offset + 2].copy_from_slice(&u16::to_le_bytes(value));
+        }
+        let without = super::compile_provisional(&located, &definition, None, 12_000_000).unwrap();
+        assert!(
+            !without
+                .wiring
+                .circuits
+                .iter()
+                .any(|circuit| circuit.controls.iter().any(|id| id == "up"))
+        );
+        let calibration: &dyn super::Calibration = &installed;
+        let with = super::compile_provisional(&located, &definition, Some(calibration), 12_000_000)
+            .unwrap();
+        assert!(with.problems.is_empty());
+        let ladder = with
+            .wiring
+            .circuits
+            .iter()
+            .find(|circuit| circuit.controls == ["down", "up"])
+            .unwrap();
+        let pressed_up = ladder
+            .cases
+            .iter()
+            .find(|case| case.positions == ["released", "pressed"])
+            .unwrap();
+        assert!(matches!(
+            pressed_up.signals.as_slice(),
+            [Signal::Analog {
+                channel: 2,
+                value: 149,
+                ..
+            }]
+        ));
+        // Until the firmware has loaded its block, nothing checks it.
+        for actuator in &with.confirmation.actuators {
+            for state in &actuator.states {
+                assert!(
+                    state
+                        .ready
+                        .iter()
+                        .chain(&state.expected)
+                        .all(|check| check.pointer.is_none())
+                );
+            }
+        }
+        // The REC panel checks the bounds it was compiled from.
+        let live = super::compile(&located, &definition, Some(calibration), 12_000_000).unwrap();
+        assert!(live.confirmation.actuators.iter().any(|actuator| {
+            actuator
+                .states
+                .iter()
+                .flat_map(|state| state.ready.iter().chain(&state.expected))
+                .any(|check| check.pointer.is_some())
+        }));
     }
 
     fn literal(lower: u16, upper: u16) -> AdcInterval {

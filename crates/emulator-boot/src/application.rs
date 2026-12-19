@@ -570,16 +570,39 @@ impl Board {
     /// Present a key pressed or released. ADC bands whose bounds live in the
     /// firmware's configuration are read from the block the firmware has loaded.
     pub fn key_input(&mut self, wire: &KeyWire, pressed: bool) -> Result<(), String> {
+        self.key_input_installed(wire, pressed, None)
+    }
+
+    /// As [`Board::key_input`]; until the firmware has loaded its
+    /// configuration, ADC bands come from `installed`, the block as the flash
+    /// holds it (`fujimod_emulator_controls::installed_configuration`), so a
+    /// key can be held from power-on.
+    pub fn key_input_installed(
+        &mut self,
+        wire: &KeyWire,
+        pressed: bool,
+        installed: Option<&dyn Calibration>,
+    ) -> Result<(), String> {
         match wire {
             KeyWire::Digital(key) => self.gpio_input(key.port, key.pin, key.active == pressed),
             KeyWire::Analog(key) => {
-                let calibration = key
+                let loaded = match key
                     .calibration
                     .map(|location| LoadedConfiguration::new(self, location))
-                    .transpose()?;
+                    .transpose()
+                {
+                    Ok(loaded) => loaded,
+                    Err(_) if installed.is_some() => None,
+                    Err(error) => return Err(error),
+                };
+                let calibration = match &loaded {
+                    Some(loaded) => Some(loaded as &dyn Calibration),
+                    None if key.calibration.is_some() => installed,
+                    None => None,
+                };
                 let (down, up) = fujimod_emulator_controls::adc_levels_from(
                     key,
-                    calibration.as_ref().map(|c| c as &dyn Calibration),
+                    calibration,
                     self.adc_sample(key.channel),
                 )?;
                 self.adc_input(key.channel, if pressed { down } else { up })

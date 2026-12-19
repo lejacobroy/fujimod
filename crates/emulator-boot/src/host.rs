@@ -478,7 +478,7 @@ impl AwaitedPositions {
                 // pointer, and on any host input still being applied.
                 let waiting = if session.powered_off() {
                     Some("the camera is powered off".to_owned())
-                } else if let Some(location) = self.location.clone() {
+                } else if let Some(location) = self.location {
                     fujimod_emulator_controls::LiveCalibration::new(session, location)
                         .err()
                         .or_else(|| {

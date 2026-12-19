@@ -58,6 +58,32 @@ The first failure stops the run; nothing is retried.
 **Afterwards, always:** remove the battery, disconnect USB, reinsert the battery.
 Exit from service mode is only by battery removal.
 
+## Full-size test against the emulator
+
+`service_capture_emulated` runs the same capture loop as the real runner (it is the
+same source file) against a modelled service camera whose memory is a snapshot of the
+`xpro2` emulator at REC. It exercises the whole host side at full size: ff80 framing,
+the gate write, the code checks, every read, the files and the manifest.
+
+```sh
+cargo run --release -p fujimod-workflows --features service-capture --example service_capture_emulated -- \
+  $F/service-capture.generated.json $F/service-capture-ranges.generated.json MEMORY_DIR /tmp/emu-dump
+```
+
+`MEMORY_DIR` holds one `NAME.bin` per range, cut from an emulator snapshot (a local
+step: the snapshot is not in git). `--camera gate-ignored` and `--camera stall=0xADDR`
+model a camera that keeps the gate closed or hangs on a read.
+
+Result with all 14 ranges (39.9 MB): 160 801 memory reads of at most 248 bytes, 14
+device-info pairs, 15 configuration reads and exactly one write (`RAM[0xf7] <- 1`); every
+dumped range is identical to the emulator's memory; the camera model recorded no unmapped
+read and no oversized read. With the gate ignored, the run writes once, sees the mismatch and
+stops. With a hung read it stops at the first timeout and keeps the finished ranges.
+
+This does **not** test the camera. The model is written from the disassembly and from
+your camera's log (reads of 256 bytes served, memory reads refused while the gate is
+closed); the emulator has no USB, so the service session itself is still unproven.
+
 ## What is and is not established
 
 Established from the update (the generator refuses if an anchor's instructions

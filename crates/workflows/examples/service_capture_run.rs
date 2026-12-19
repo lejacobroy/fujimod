@@ -16,39 +16,11 @@
 //! This tool never uses a USB proxy or a shared link.
 use fujimod_usb::connection::{self, Connection, DeviceFilter, TransferOptions};
 use fujimod_workflows::service_capture::{Facts, Region, UsbIds};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    num::NonZeroU32,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{fs, num::NonZeroU32, path::PathBuf, time::Duration};
 
-#[derive(Deserialize)]
-struct Ranges {
-    firmware_id: String,
-    firmware_sha256: String,
-    ranges: Vec<Extent>,
-}
-#[derive(Clone, Deserialize)]
-struct Extent {
-    name: String,
-    address: u32,
-    size: u32,
-    group: String,
-}
-#[derive(Serialize)]
-struct Done {
-    name: String,
-    address: u32,
-    size: u32,
-    sha256: String,
-    seconds: f64,
-}
-
-type Failure = Box<dyn std::error::Error>;
+#[path = "support/capture.rs"]
+mod capture;
+use capture::{Extent, Failure, Ranges, capture};
 
 fn main() -> Result<(), Failure> {
     futures_lite::future::block_on(run())
@@ -177,49 +149,7 @@ async fn run() -> Result<(), Failure> {
     .await?;
     connection.set_tool("Service memory capture".into());
     let mut session = connection.begin_session(None).await?;
-    let mut manifest: Vec<Done> = Vec::new();
-    let outcome = async {
-        for (extent, plan) in wanted.iter().zip(plans) {
-            let started = Instant::now();
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(output.join(format!("{}.partial", extent.name)))?;
-            let mut digest = Sha256::new();
-            let mut reader = plan.prepare(&mut session, &ids).await?;
-            let mut shown = 0;
-            while let Some(chunk) = reader.next_chunk().await? {
-                file.write_all(&chunk)?;
-                digest.update(&chunk);
-                let done = reader.bytes_completed();
-                if done - shown >= 256 << 10 || done == extent.size {
-                    println!("{} {done}/{} bytes", extent.name, extent.size);
-                    shown = done;
-                }
-            }
-            if reader.bytes_completed() != extent.size {
-                return Err::<(), Failure>(format!("{} ended short", extent.name).into());
-            }
-            file.sync_all()?;
-            fs::rename(
-                output.join(format!("{}.partial", extent.name)),
-                output.join(format!("{}.bin", extent.name)),
-            )?;
-            manifest.push(Done {
-                name: extent.name.clone(),
-                address: extent.address,
-                size: extent.size,
-                sha256: format!("{:x}", digest.finalize()),
-                seconds: started.elapsed().as_secs_f64(),
-            });
-            fs::write(
-                output.join("manifest.json"),
-                serde_json::to_string_pretty(&manifest)?,
-            )?;
-        }
-        Ok(())
-    }
-    .await;
+    let outcome = capture(&mut session, &ids, &wanted, plans, &output).await;
     println!(
         "Remove the battery, disconnect USB, then reinsert the battery before normal startup."
     );

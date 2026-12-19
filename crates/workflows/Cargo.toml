@@ -37,6 +37,10 @@ required-features = ["service-capture"]
 name = "service_capture_run"
 required-features = ["service-capture"]
 
+[[example]]
+name = "service_capture_emulated"
+required-features = ["service-capture"]
+
 [dev-dependencies]
 nusb.workspace = true
 fujimod-catalog-firmware-identity.workspace = true

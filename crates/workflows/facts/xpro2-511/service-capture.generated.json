@@ -25,7 +25,7 @@
   "read_mode": "slow",
   "ram": {
     "address": 40271872,
-    "size": 851968
+    "size": 4325376
   },
   "bulk": null,
   "code_checks": [

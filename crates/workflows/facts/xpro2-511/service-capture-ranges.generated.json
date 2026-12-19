@@ -5,7 +5,7 @@
     {
       "name": "configuration-mirror",
       "address": 40271872,
-      "size": 851968,
+      "size": 4325376,
       "static_bytes": 0,
       "group": "runtime"
     },

@@ -52,6 +52,11 @@ class Image:
             return TABLE + pointer - page
 
         self.units: list[tuple[int, bytes]] = []
+        # Every non-empty section row (index, address, size, end, bss, nor_offset,
+        # span, flags, compressed) and the overlay bank's (base, size), for locators
+        # that need where memory is laid out, not only what it holds.
+        self.rows: list[tuple[int, ...]] = []
+        self.bank: tuple[int, int] | None = None
         bank_source = None
         offset = table(rows_pointer)
         while True:
@@ -62,6 +67,7 @@ class Image:
                 break
             if size == 0:
                 continue
+            self.rows.append(row)
             if address == 0:
                 bank_source = nor_offset
                 continue
@@ -81,6 +87,7 @@ class Image:
                 self.units.append((address, nor[nor_offset : nor_offset + size]))
         if bank_source is not None:
             base, size = struct.unpack_from("<2I", nor, table(overlay_pointer) + 4)
+            self.bank = (base, size)
             self.units.append((base, nor[bank_source : bank_source + size]))
 
     def unit(self, address: int) -> tuple[int, bytes]:

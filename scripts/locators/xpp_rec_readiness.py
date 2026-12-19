@@ -39,6 +39,7 @@ import json
 import struct
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -104,7 +105,7 @@ class Code:
         return found
 
 
-def accesses(image: Image, base: int, data: bytes):
+def accesses(image: Image, base: int, data: bytes) -> Iterator[tuple[int, int]]:
     """Yield (address, effective address) for every load or store whose
     address the preceding constant-building instructions determine."""
     count = len(data) // 4
@@ -221,9 +222,7 @@ def port_check(reference: Code, target: Code, check: dict) -> dict:
     needle = packed(data[address - base : address - base + size - size % 4])
     places = target.places(needle)
     if len(places) != 1:
-        raise SystemExit(
-            f"routine {address:#x} has {len(places)} places in the target"
-        )
+        raise SystemExit(f"routine {address:#x} has {len(places)} places in the target")
     found = places[0]
     print(f"{address:#x} -> {found:#x} ({size} bytes)", file=sys.stderr)
     return {
@@ -256,9 +255,7 @@ def main() -> None:
     arguments = parser.parse_args()
     reference_image = Image(Path(arguments.reference[2]))
     _, reference_folder = verified(reference_image, *arguments.reference[:2])
-    source = json.loads(
-        (reference_folder / "rec-readiness.generated.json").read_text()
-    )
+    source = json.loads((reference_folder / "rec-readiness.generated.json").read_text())
     image = Image(arguments.update)
     identity, folder = verified(image, arguments.body, arguments.version)
     reference, target = Code(reference_image), Code(image)

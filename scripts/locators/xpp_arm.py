@@ -8,6 +8,7 @@ grows beyond them fails loudly rather than answering wrongly.
 """
 
 import struct
+from collections.abc import Callable
 
 from xpp_image import Image
 
@@ -34,11 +35,25 @@ def movw_value(word: int) -> int:
 
 
 class Cpu:
-    """One A32 core over an `Image`, with a private stack and scratch RAM."""
+    """One A32 core over an `Image`, with a private stack and scratch RAM.
 
-    def __init__(self, image: Image, ram: dict[int, int] | None = None) -> None:
+    `calls`, when given, sees every BL before it is taken. Returning a value
+    skips the callee and hands that value back in r0; returning None runs it.
+    `unmapped`, when given, is the byte read from an address that neither the
+    scratch RAM nor the image holds; otherwise such a read stops the run.
+    """
+
+    def __init__(
+        self,
+        image: Image,
+        ram: dict[int, int] | None = None,
+        calls: Callable[[Cpu, int], int | None] | None = None,
+        unmapped: int | None = None,
+    ) -> None:
         self.image = image
         self.ram: dict[int, int] = dict(ram or {})
+        self.calls = calls
+        self.unmapped = unmapped
         self.r = [0] * 16
         self.n = self.z = self.c = self.v = False
 
@@ -48,6 +63,8 @@ class Cpu:
             byte_address = address + offset
             if byte_address in self.ram:
                 byte = self.ram[byte_address]
+            elif self.unmapped is not None and not self.image.mapped(byte_address):
+                byte = self.unmapped
             else:
                 byte = self.image.read(byte_address, 1)[0]
             value |= byte << (8 * offset)
@@ -140,9 +157,15 @@ class Cpu:
             offset = word & 0xFFFFFF
             if offset & 0x800000:
                 offset -= 1 << 24
+            target = (pc + 8 + 4 * offset) & MASK
             if word & 0x01000000:
+                if self.calls is not None:
+                    answer = self.calls(self, target)
+                    if answer is not None:
+                        self.r[0] = answer & MASK
+                        return pc + 4
                 self.r[14] = pc + 4
-            return (pc + 8 + 4 * offset) & MASK
+            return target
         if word & 0x0FF00000 == 0x03000000:  # movw
             self.r[(word >> 12) & 0xF] = movw_value(word)
             return pc + 4

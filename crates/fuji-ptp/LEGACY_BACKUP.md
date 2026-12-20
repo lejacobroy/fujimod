@@ -25,8 +25,12 @@ menus and matched in every mapped field.
 - Slot names start 59 bytes after each anchor and are zero-filled to the end of
   the 256-byte slot record. The camera's maximum name length is not recorded.
 - The payload starts with a 32-bit word that no sum or CRC-32 tried here
-  reproduces. It may be an integrity check, so `plan_edits` and
-  `plan_with_names` refuse X-Pro2 files and no candidate is produced. Native
+  reproduces. A second backup of the same camera, downloaded with
+  `backup::download` 70 minutes later, differed from the first in 26 bytes
+  of current shooting state ahead of the slots, yet kept the same first word.
+  So the word is not a check over the whole payload. It may still protect the
+  slot records, which did not change, so `plan_edits` and
+  `plan_with_names` still refuse X-Pro2 files and no candidate is produced. Native
   restore stays refused for this body.
 - WB shifts and the per-slot bytes outside the mapped fields are not decoded.
 

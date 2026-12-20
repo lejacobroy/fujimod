@@ -135,6 +135,28 @@ The camera marks a RAF with 1 and a JPEG with 7, so the emulator's JPEG
 matched the hardware; only the RAF case had not been observed. A RAW+JPEG
 pair arrives in a single pending list, RAF first.
 
+## Other PTP features on a real X-Pro2
+
+The same camera and WebUSB setup ran the `fuji-ptp` live view, telemetry,
+AF, settings backup and media APIs from branch `de88c8350`, all read-only.
+
+| Feature | PC connection mode | Result |
+|---|---|---|
+| Live view | TETHER FIXED | Works. `InitiateOpenCapture`/`TerminateOpenCapture` advertised, `LiveViewSize` (`d174`) absent. Three 640×480 JPEG frames of about 18 KB, each with one preview object to release; priority returned. |
+| Histogram `d22f` | TETHER FIXED | Not offered: `GetDevicePropValue` answers `0x200a`, before and during live view. |
+| Battery `5001` | TETHER FIXED | Advertised, but reading it answers `0x200a`. `BatteryLevel` and both `BatteryInfo` properties are absent. |
+| Focus position `d171` | TETHER FIXED | Reads `-4`. |
+| Focus area `d395` | TETHER FIXED | The descriptor declares data type `0xff01`, which `ptp::DataType` rejects. |
+| Free buffer `d20e` | TETHER FIXED | 20. |
+| AF cycle | TETHER FIXED | `Tether::autofocus` fails: `InitiateCapture` after gesture `0x9100` (AF-S) or `0xa000` (M) answers `0x2002`, and so does the unlock. The gesture list `d208` offers `0x0104`, `0x0200`/`4`, `0x0304`, `0x0500`/`0x0c`, `0xa000`/`6`, `0x9000`/`2` and `0x9100`/`1`. The half press `0x0200`/`4` that the tether shot uses works. |
+| Settings backup | USB RAW CONV./BACKUP RESTORE | `backup::download` returns object 0: 5,628 bytes, model `X-Pro2`, the same format as X Acquire. `Inspector` decodes all seven slots. In TETHER FIXED it stops at the USB mode qualification, as designed. |
+| Card | RAW CONV. | Only the empty virtual storages "Still" and "Live". |
+| Card | USB CARD READER | One storage "External Memory" (type 4, FAT, 253 GB). `d16e` answers `0x200a`. A `GetObjectHandles` over the whole card (parent 0) ended after 26 s with a USB fault. |
+
+So live view, the settings backup and the half press work on the X-Pro2
+without changes. The X-Pro2 AF gestures in `Tether::autofocus` (`0x9100`/`1`)
+were never confirmed on hardware and are refused outside live view.
+
 ## Service chord
 
 The published chord is focus stick up (`8DIR_U`) plus shutter fully pressed

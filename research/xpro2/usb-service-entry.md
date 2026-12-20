@@ -117,11 +117,23 @@ mode 5 (tether). The shot was taken in RAW.
 | Priority return | refused while the frame stayed on the camera | same |
 
 So the short descriptors are confirmed on hardware, and the emulator's
-38/31 control count matches the camera exactly. The emulator's association
-type (7, on a JPEG) did not match the camera's (1, on a RAF), which led to
-the format-only check above. The refused priority return matches what
-`Tether::release` documents: the camera keeps priority while an unsaved
-frame is pending.
+38/31 control count matches the camera exactly. The refused priority return
+matches what `Tether::release` documents: the camera keeps priority while an
+unsaved frame is pending.
+
+With the format-only check (branch `24af8eb30`), three shots in a row all
+passed, each taking priority, shooting, saving, deleting the frame from the
+Still storage and returning priority:
+
+| Image quality | Pending | Frames saved |
+|---|---|---|
+| RAW | `[1]` | `DSCF0001.raf`, `b103`, association type 1, 31,344,400 bytes |
+| FINE | `[2]` | `DSCF0002.jpg`, `3801`, association type 7, 14,917,146 bytes |
+| RAW+FINE | `[3, 4]` | `DSCF0003.raf`, type 1, 31,664,624 bytes; `DSCF0004.jpg`, type 7, 14,900,989 bytes |
+
+The camera marks a RAF with 1 and a JPEG with 7, so the emulator's JPEG
+matched the hardware; only the RAF case had not been observed. A RAW+JPEG
+pair arrives in a single pending list, RAF first.
 
 ## Service chord
 

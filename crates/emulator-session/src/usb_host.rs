@@ -179,6 +179,12 @@ impl<'a> UsbHost<'a> {
         Ok(data.len())
     }
 
+    /// Let a short slice of guest time pass, as a host idles between
+    /// transactions while the device works.
+    pub fn idle(&mut self) -> Result<(), String> {
+        self.guest.settle()
+    }
+
     /// Send a zero-length packet, which ends an OUT transfer that filled its
     /// last packet.
     pub fn bulk_out_zero_length(&mut self, endpoint: u8) -> Result<(), String> {

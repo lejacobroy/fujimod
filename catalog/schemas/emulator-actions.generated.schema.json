@@ -207,6 +207,18 @@
             "ptp_session"
           ],
           "type": "object"
+        },
+        {
+          "description": "After the enumeration of an application-profile board (and after a\n`ptp_session`, when both are given), tether the camera as fujimod's\nUSB tether does: take host priority, inspect every control, shoot\nonce, download the frame, and return priority. The camera's PC\nconnection mode must be USB tether shooting.",
+          "properties": {
+            "ptp_tether": {
+              "$ref": "#/$defs/PtpTether"
+            }
+          },
+          "required": [
+            "ptp_tether"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -424,6 +436,11 @@
     "PtpSession": {
       "additionalProperties": false,
       "description": "A read-only PTP session right after the USB enumeration; it takes no options.",
+      "type": "object"
+    },
+    "PtpTether": {
+      "additionalProperties": false,
+      "description": "A USB tether exchange right after the USB enumeration; it takes no options.",
       "type": "object"
     },
     "UsbCable": {

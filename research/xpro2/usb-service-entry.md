@@ -51,6 +51,58 @@ emulated bulk pair, in the order a desktop host opens a camera.
   answers `0x2010` (no thumbnail present), as it should.
 - `CloseSession` answers OK.
 
+## PC connection modes and USB tether
+
+SET UP > CONNECTION SETTING > PC CONNECTION MODE offers USB CARD READER
+(the default, above), USB TETHER SHOOTING AUTO, USB TETHER SHOOTING FIXED,
+WIRELESS TETHER SHOOTING FIXED (greyed out) and USB RAW CONV./BACKUP
+RESTORE. Selected through the emulated menus, with the cable plugged in
+afterwards:
+
+- Both USB RAW CONV./BACKUP RESTORE and USB TETHER SHOOTING FIXED change
+  the PTP identity: 27 operations (adding `100e` InitiateCapture, `1017`,
+  `1018`, `101c`), events `4002`-`4005`, `400d`, `c006`, 168 properties
+  (`5001`-`501c`, `d001`-`d01c`, `d100`-`d161`, `d200`-`d21b`, `d406`,
+  `d407`), capture and image formats `3800`, `3801`, `b103`, and two
+  storages: `0x10000001` "Still" and `0x10000002` "Live" (fixed RAM,
+  generic hierarchical, read-only with deletion, no size).
+- In RAW CONV./BACKUP RESTORE mode only 5 of the 168 properties answer
+  GetDevicePropValue (`d208`, `d20b`, `d212`, `d406`, `d407`); the rest
+  answer `0x200a`. In tether mode 42 answer, among them `5003` image size
+  `6000x4000`, `d153` firmware `0x0511` and `d207` priority 1 (camera).
+- `d16e` (USB mode) is not in the list, yet answers 5 in tether mode, as
+  `fuji-ptp` expects.
+
+A `ptp_tether` action runs `fuji-ptp`'s USB tether against the camera:
+`Tether::usb` takes host priority (`d207` 1 → 2), inspects every control,
+shoots once (half press `0x0200`, release `0x0304` through `d208` and
+InitiateCapture), waits for the frame, saves it and returns priority. With
+the focus selector on M, the whole exchange passes: 38 controls described,
+31 writable; one frame pending 76 guest ms after the shot,
+`DSCF0001.jpg`, JPEG, 6000×4000, 1,765,477 bytes, downloaded and deleted
+from the Still storage. (In AF-S the emulated half press answers AF status
+3, focus failed, and the shot stops there.)
+
+The X-Pro2 departs from the PTP layouts `fujimod-ptp` and `fuji-ptp`
+expected in two places, both fixed on this branch:
+
+- It omits the form flag byte of every property descriptor without a form:
+  `d153` arrives as `53d1 0400 00 0000 1105`, ending after its current value.
+  Seven properties did that (`5011` clock, `d100`, `d153`, `d20b`, `d20d`,
+  `d215`, `d216`), so `Property::read` refused them, which also stopped
+  `Tether::inspect` over all controls and fujimod's clock reader.
+  `Property::read` now reads a descriptor that ends after its current value
+  as having no form.
+- It gives a tethered still association type 7 (ancillary data) instead of
+  0, so `Tether::save` refused it as "expected a volatile still of known
+  size". Type 7 on a non-folder format is now accepted; type 1 on a JPEG is
+  still refused.
+
+Both come from the stock firmware's own containers (the container lengths
+match the short descriptors), but they were observed in the emulator only.
+A tether shot from fujimod on a real X-Pro2 in USB TETHER SHOOTING FIXED
+would confirm them.
+
 ## Service chord
 
 The published chord is focus stick up (`8DIR_U`) plus shutter fully pressed

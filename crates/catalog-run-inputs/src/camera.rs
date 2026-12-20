@@ -400,6 +400,12 @@ pub enum ActionInput {
     /// file's thumbnail and contents, every listed device property's value,
     /// CloseSession.
     PtpSession(PtpSession),
+    /// After the enumeration of an application-profile board (and after a
+    /// `ptp_session`, when both are given), tether the camera as fujimod's
+    /// USB tether does: take host priority, inspect every control, shoot
+    /// once, download the frame, and return priority. The camera's PC
+    /// connection mode must be USB tether shooting.
+    PtpTether(PtpTether),
 }
 
 /// A key press and its hold.
@@ -507,6 +513,12 @@ pub struct Ff80Identify {}
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PtpSession {}
+
+/// A USB tether exchange right after the USB enumeration; it takes no options.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PtpTether {}
 
 /// A memory range read over ff80.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -47,7 +47,9 @@ ff80_identify ({}) and ff80_read ({address, size, sha256?}) (XP5: right after us
 ff80 session reads the device information, then each range in order, and prints its SHA-256),\n\
 ptp_session ({}, an application-profile board: right after usb_enumerate, a read-only PTP session\n\
 prints the device information, storages, objects, the first file's thumbnail and contents, and\n\
-every listed property's value),\n\
+every listed property's value), ptp_tether ({}, the same, with the camera in USB tether shooting:\n\
+fujimod's USB tether takes priority, inspects the controls, shoots once and downloads the frame,\n\
+into --output when given),\n\
 adc ({channel, sample}),\n\
 picture (a picture spec, as\n\
 the description's picture), picture_ev (stops) or picture_focus (N, N% or none).\n\
@@ -435,6 +437,7 @@ struct Actions {
     /// `(address, size, expected sha256)`, in order.
     ff80_reads: Vec<(u32, u32, Option<String>)>,
     ptp_session: bool,
+    ptp_tether: bool,
 }
 
 impl Actions {
@@ -533,6 +536,11 @@ impl Actions {
                         return Err("ptp_session is given once".into());
                     }
                 }
+                ActionInput::PtpTether(_) => {
+                    if std::mem::replace(&mut built.ptp_tether, true) {
+                        return Err("ptp_tether is given once".into());
+                    }
+                }
                 ActionInput::UsbEnumerate(_) => {
                     if built.usb_enumerate_at_ms.replace(at).is_some() {
                         return Err("the USB port is enumerated once".into());
@@ -591,13 +599,14 @@ impl Actions {
         {
             return Err("ff80 actions follow a usb_enumerate action".into());
         }
-        if self.ptp_session && !application {
+        let ptp = self.ptp_session || self.ptp_tether;
+        if ptp && !application {
             return Err(format!(
-                "ptp_session needs an application-profile run, not {generation}"
+                "ptp_session and ptp_tether need an application-profile run, not {generation}"
             ));
         }
-        if self.ptp_session && self.usb_enumerate_at_ms.is_none() {
-            return Err("ptp_session follows a usb_enumerate action".into());
+        if ptp && self.usb_enumerate_at_ms.is_none() {
+            return Err("ptp_session and ptp_tether follow a usb_enumerate action".into());
         }
         if !power && !self.power.is_empty() {
             return Err(format!(
@@ -1313,7 +1322,7 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
 
 fn enumerate_application_usb(
     started: &mut boot::application::Started,
-    ptp: bool,
+    ptp: ptp_client::Requests<'_>,
 ) -> Result<(), String> {
     struct Guest<'a>(&'a mut boot::application::Started);
     impl fujimod_emulator_session::usb_host::UsbGuest for Guest<'_> {
@@ -1363,14 +1372,14 @@ fn enumerate_application_usb(
             for (n, configuration) in found.configurations.iter().enumerate() {
                 eprintln!("FUJIMOD usb: configuration[{n}]={}", hex(configuration));
             }
-            if !ptp {
+            if !ptp.session && !ptp.tether {
                 return Ok(());
             }
             let configuration = found
                 .configurations
                 .first()
                 .ok_or("the USB device has no configuration")?;
-            ptp_client::run(&mut host, configuration).map_err(|error| format!("ptp: {error}"))
+            ptp_client::run(&mut host, configuration, ptp).map_err(|error| format!("ptp: {error}"))
         }
         Err(error) => {
             let boot::application::Board::Shared(session) = &guest.0.board;
@@ -1581,7 +1590,14 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
         {
             let at = deadline(Duration::from_millis(at_ms));
             if at <= now {
-                enumerate_application_usb(board, options.actions.ptp_session)?;
+                enumerate_application_usb(
+                    board,
+                    ptp_client::Requests {
+                        session: options.actions.ptp_session,
+                        tether: options.actions.ptp_tether,
+                        output: output.as_deref(),
+                    },
+                )?;
                 usb_enumerate_at = None;
             }
         }
@@ -2315,6 +2331,23 @@ mod tests {
         );
         let error = ptp.refuse("XP5", true, false, true, false).unwrap_err();
         assert!(error.contains("ptp_session"), "{error}");
+        let tether = list(serde_json::json!([
+            {"at_ms": 5000, "usb": {"connected": true}},
+            {"at_ms": 13500, "usb_enumerate": {}},
+            {"at_ms": 13500, "ptp_tether": {}}
+        ]))
+        .unwrap();
+        assert!(tether.ptp_tether && !tether.ptp_session);
+        assert!(
+            tether
+                .refuse("application-profile", false, true, true, true)
+                .is_ok()
+        );
+        let alone = list(serde_json::json!([{"at_ms": 0, "ptp_tether": {}}])).unwrap();
+        let error = alone
+            .refuse("application-profile", false, true, true, true)
+            .unwrap_err();
+        assert!(error.contains("usb_enumerate"), "{error}");
         let alone = list(serde_json::json!([{"at_ms": 0, "ptp_session": {}}])).unwrap();
         let error = alone
             .refuse("application-profile", false, true, true, true)
@@ -2719,6 +2752,19 @@ mod ff80_client {
 mod ptp_client {
     use fujimod_emulator_session::usb_host::UsbHost;
     use fujimod_ptp::{Session, UsbPipe, UsbTransport};
+    use std::cell::RefCell;
+
+    /// The PTP exchanges a run asks for after the enumeration.
+    #[derive(Clone, Copy)]
+    pub(super) struct Requests<'a> {
+        pub session: bool,
+        pub tether: bool,
+        /// Where a tethered frame is written, when given.
+        pub output: Option<&'a std::path::Path>,
+    }
+
+    /// Host-side waits for a tethered frame, in guest milliseconds.
+    const FRAME_WAIT_MS: u32 = 20_000;
 
     /// Object information read per run, enough to see a card's layout.
     const OBJECT_INFOS: usize = 32;
@@ -2789,20 +2835,27 @@ mod ptp_client {
         }
     }
 
-    struct Pipe<'h, 'a> {
-        host: &'h mut UsbHost<'a>,
+    /// The host is shared so that a tether can let guest time pass between
+    /// transactions; each transfer borrows it only while it runs.
+    type Host<'m, 'a> = RefCell<&'m mut UsbHost<'a>>;
+
+    struct Pipe<'h, 'm, 'a> {
+        host: &'h Host<'m, 'a>,
         endpoints: &'h StillImage,
     }
 
-    impl UsbPipe for Pipe<'_, '_> {
+    impl UsbPipe for Pipe<'_, '_, '_> {
         async fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+            let mut host = self.host.borrow_mut();
             if bytes.is_empty() {
-                return self.host.bulk_out_zero_length(self.endpoints.bulk_out);
+                return host.bulk_out_zero_length(self.endpoints.bulk_out);
             }
-            self.host.bulk_out(self.endpoints.bulk_out, bytes).map(drop)
+            host.bulk_out(self.endpoints.bulk_out, bytes).map(drop)
         }
         async fn read(&mut self, maximum: usize) -> Result<Vec<u8>, String> {
-            self.host.bulk_in(self.endpoints.bulk_in, maximum)
+            self.host
+                .borrow_mut()
+                .bulk_in(self.endpoints.bulk_in, maximum)
         }
         fn packet_size(&self) -> usize {
             self.endpoints.packet
@@ -2829,7 +2882,11 @@ mod ptp_client {
             .join(",")
     }
 
-    pub(super) fn run(host: &mut UsbHost<'_>, configuration: &[u8]) -> Result<(), String> {
+    pub(super) fn run(
+        host: &mut UsbHost<'_>,
+        configuration: &[u8],
+        requests: Requests<'_>,
+    ) -> Result<(), String> {
         let endpoints = still_image(configuration)?;
         eprintln!(
             "FUJIMOD ptp: interface {} bulk out {:#04x} in {:#04x}, {} byte packets",
@@ -2837,10 +2894,19 @@ mod ptp_client {
         );
         // SET_CONFIGURATION.
         host.control_out([0, 9, endpoints.configuration, 0, 0, 0, 0, 0], &[])?;
-        futures_lite::future::block_on(session(host, &endpoints)).map_err(|e| e.to_string())
+        let host = RefCell::new(host);
+        if requests.session {
+            futures_lite::future::block_on(session(&host, &endpoints))
+                .map_err(|e| e.to_string())?;
+        }
+        if requests.tether {
+            futures_lite::future::block_on(tether(&host, &endpoints, requests.output))
+                .map_err(|e| format!("tether: {e}"))?;
+        }
+        Ok(())
     }
 
-    async fn session(host: &mut UsbHost<'_>, endpoints: &StillImage) -> fujimod_ptp::Result<()> {
+    async fn session(host: &Host<'_, '_>, endpoints: &StillImage) -> fujimod_ptp::Result<()> {
         let transport = UsbTransport::new(Pipe { host, endpoints });
         // A host reads the device information outside any session first.
         let mut probe = Session::attached(transport, 0);
@@ -2974,6 +3040,145 @@ mod ptp_client {
         session.close().await?;
         eprintln!("FUJIMOD ptp: session closed");
         Ok(())
+    }
+
+    /// fujimod's USB tether against the running camera: priority, controls,
+    /// one frame shot and downloaded, priority returned.
+    async fn tether(
+        host: &Host<'_, '_>,
+        endpoints: &StillImage,
+        output: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        use fujimod_fuji_ptp::controls;
+        use fujimod_fuji_ptp::tether::{Tether, Timing};
+        let text = |e: fujimod_ptp::Error| e.to_string();
+        let transport = UsbTransport::new(Pipe { host, endpoints });
+        let mut session = Session::open(transport).await.map_err(text)?;
+        eprintln!(
+            "FUJIMOD ptp tether: usb mode {:?}",
+            controls::usb_mode(&mut session).await
+        );
+        // Guest time passes with each transaction, not with host sleeps.
+        let timing = Timing {
+            settle: std::time::Duration::ZERO,
+            poll: std::time::Duration::ZERO,
+            attempts: 4000,
+        };
+        // Raw descriptors this host cannot parse, before priority changes
+        // anything, so that a failure below can be told apart.
+        let info = session.device_info().await.map_err(text)?;
+        for &control in controls::Control::ALL {
+            let code = control as u16;
+            if !info.properties.contains(&code) {
+                continue;
+            }
+            if let Ok(reply) = session
+                .call(fujimod_ptp::GET_DEVICE_PROP_DESC, &[code.into()], None)
+                .await
+                && let Err(error) = fujimod_ptp::Property::parse(&reply.data)
+            {
+                eprintln!(
+                    "FUJIMOD ptp tether: descriptor {code:#06x} ({control:?}) unparsable ({error}): {}",
+                    hex(&reply.data)
+                );
+            }
+        }
+        let mut tether = Tether::usb(&mut session, timing).await.map_err(text)?;
+        eprintln!("FUJIMOD ptp tether: host priority taken");
+        let mut frame = None;
+        let shot = shoot(&mut tether, host, output, &mut frame).await;
+        let released = tether.release().await;
+        drop(tether);
+        if shot.is_err()
+            && let Some(handle) = frame
+        {
+            // What the camera says about the frame fujimod refused.
+            eprintln!(
+                "FUJIMOD ptp tether: frame {handle:#010x} information {:?}",
+                session.object_info(handle).await
+            );
+        }
+        let shot = shot?;
+        released.map_err(|e| format!("release: {e}"))?;
+        eprintln!("FUJIMOD ptp tether: priority returned, {shot}");
+        Ok(())
+    }
+
+    async fn shoot<T: fujimod_ptp::Transport>(
+        tether: &mut fujimod_fuji_ptp::tether::Tether<'_, T>,
+        host: &Host<'_, '_>,
+        output: Option<&std::path::Path>,
+        frame: &mut Option<u32>,
+    ) -> Result<String, String> {
+        use fujimod_fuji_ptp::controls::{Control, Support};
+        let text = |e: fujimod_ptp::Error| e.to_string();
+        // One control at a time, so that a descriptor this host cannot parse
+        // is reported without hiding the others.
+        let mut observed = Vec::new();
+        for &control in Control::ALL {
+            match tether.inspect(&[control]).await {
+                Ok(found) => observed.extend(found),
+                Err(error) => eprintln!(
+                    "FUJIMOD ptp tether: control {control:?} ({:#06x}) descriptor: {error}",
+                    control as u16
+                ),
+            }
+        }
+        let mut writable = 0;
+        for control in &observed {
+            let Some(descriptor) = &control.descriptor else {
+                continue;
+            };
+            writable += usize::from(control.support == Support::Writable);
+            eprintln!(
+                "FUJIMOD ptp tether: control {:?} ({:#06x}) {:?} current {:?}",
+                control.control, control.control as u16, control.support, descriptor.current
+            );
+        }
+        eprintln!(
+            "FUJIMOD ptp tether: {} controls described, {writable} writable",
+            observed.iter().filter(|c| c.descriptor.is_some()).count()
+        );
+        tether.shoot().await.map_err(|e| format!("shoot: {e}"))?;
+        eprintln!("FUJIMOD ptp tether: shot");
+        let mut waited = 0;
+        let pending = loop {
+            let pending = tether.pending().await.map_err(text)?;
+            if !pending.is_empty() {
+                break pending;
+            }
+            if waited >= FRAME_WAIT_MS {
+                return Err(format!("no frame pending after {waited} ms"));
+            }
+            host.borrow_mut().idle()?;
+            waited += 1;
+        };
+        eprintln!("FUJIMOD ptp tether: frames pending {pending:08x?} after {waited} idle ms");
+        *frame = Some(pending[0]);
+        let mut saved = String::new();
+        tether
+            .save(pending[0], |info, data| {
+                saved = format!(
+                    "frame {:?} format {:#06x} {}x{} {} bytes sha256={}",
+                    info.filename,
+                    info.format,
+                    info.width,
+                    info.height,
+                    data.len(),
+                    digest(data)
+                );
+                if let Some(directory) = output {
+                    let path = directory.join(format!("tether-{}", info.filename));
+                    std::fs::write(&path, data).map_err(|e| {
+                        fujimod_ptp::Error::Transport(format!("{}: {e}", path.display()))
+                    })?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("save: {e}"))?;
+        eprintln!("FUJIMOD ptp tether: saved {saved}");
+        Ok(saved)
     }
 
     #[cfg(test)]

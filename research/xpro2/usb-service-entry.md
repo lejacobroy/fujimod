@@ -9,8 +9,9 @@ and stored at NOR offset `0x20000` in the inverted update.
 
 An application-profile run can plug the USB cable and enumerate the port.
 The X-Pro2 reaches REC, the DWC3 controller comes up, and a normal boot
-enumerates as `04cb:02cb` (`USB PTP Camera`). `GetDeviceInfo` and
-`OpenSession` answer.
+enumerates as `04cb:02cb` (`USB PTP Camera`). A `ptp_session` action
+then runs a whole read-only PTP session on that port (see
+[Normal PTP session](#normal-ptp-session)).
 
 Two emulator changes made that possible:
 
@@ -19,6 +20,36 @@ Two emulator changes made that possible:
   61 disabled, which previously stalled guest time around 10.6 s.
 - The USB node records the cable VBUS GPIO, and plugging the cable raises
   that contact together with the DWC3 link.
+
+## Normal PTP session
+
+Actions: cable at 5 s, `usb_enumerate` and `ptp_session` at 13.5 s, on a
+15 s run (about 17 s of wall time). The client is `fujimod-ptp` over the
+emulated bulk pair, in the order a desktop host opens a camera.
+
+- Interface 0, class 6/1/1, bulk OUT `0x01`, bulk IN `0x81`, 512-byte
+  packets; the interrupt endpoint `0x82` is not read.
+- `GetDeviceInfo` before the session: PTP 1.00, vendor extension 6
+  (`fujifilm.co.jp: 1.0; `), functional mode 0, `FUJIFILM` / `X-Pro2` /
+  `5.11`, a serial number present.
+- Operations: `1001`-`100d`, `100f`, `1014`-`1016`, `101b`, and the vendor
+  ones `900c`, `900d`, `901d`, `9801`, `9802`, `9803`, `9805`. `900c`/`900d`
+  are the operations X Acquire uses to send a firmware file, so even the
+  normal identity takes firmware uploads. No capture operation is listed:
+  this is the card-access mode, not tethering.
+- Events `4002`-`4006`, `4008`, `4009`. Image formats `3801` (EXIF/JPEG)
+  and `3808`; no capture formats.
+- Properties and their values: `5001` (battery level) = `0a`, `d303` = `01`,
+  `d406` = `01 00 00` (3 bytes), `d407` = `01 00 00 00`.
+- One storage, `0x10000001`, type 4 (removable RAM), filesystem 3 (DCF), read-write,
+  `External Memory`, for both card slots. Each slot is a virtual folder at
+  the root: `SLOT 1`, then `SLOT 2` when a second card is present, each
+  holding its own `DCIM` tree.
+- `GetObjectInfo` answers for folders (format `3001`) and files.
+  `GetObject` returned a 77,219-byte JPEG byte for byte (same SHA-256 as the
+  card's file). `GetThumb` on that JPEG, which has no EXIF thumbnail,
+  answers `0x2010` (no thumbnail present), as it should.
+- `CloseSession` answers OK.
 
 ## Service chord
 

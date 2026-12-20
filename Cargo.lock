@@ -2626,6 +2626,7 @@ dependencies = [
  "fujimod-emulator-gui",
  "fujimod-emulator-models",
  "fujimod-emulator-session",
+ "fujimod-ptp",
  "fujimod-usb",
  "fujimod-workspace-hack",
  "futures-lite",

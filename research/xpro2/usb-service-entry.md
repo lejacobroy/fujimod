@@ -93,15 +93,35 @@ expected in two places, both fixed on this branch:
   `Tether::inspect` over all controls and fujimod's clock reader.
   `Property::read` now reads a descriptor that ends after its current value
   as having no form.
-- It gives a tethered still association type 7 (ancillary data) instead of
-  0, so `Tether::save` refused it as "expected a volatile still of known
-  size". Type 7 on a non-folder format is now accepted; type 1 on a JPEG is
-  still refused.
+- It fills AssociationType on tethered stills that are plain files, so
+  `Tether::save` refused them as "expected a volatile still of known size".
+  The emulated JPEG carries 7; a RAF from the real camera carries 1. PTP
+  defines the field only for association objects, so `Tether::save` now
+  identifies a folder by its format (`0x3001`) alone.
 
-Both come from the stock firmware's own containers (the container lengths
-match the short descriptors), but they were observed in the emulator only.
-A tether shot from fujimod on a real X-Pro2 in USB TETHER SHOOTING FIXED
-would confirm them.
+### On a real X-Pro2
+
+A real X-Pro2 on firmware 5.11, in USB TETHER SHOOTING FIXED with the focus
+selector on M, was driven over WebUSB from a Mac (Chrome) with
+`fujimod-usb`, `fujimod-ptp` and `fuji-ptp` built to wasm. The camera
+answered `04cb:02cb`, "FUJIFILM X-Pro2", firmware 5.11, 168 properties, USB
+mode 5 (tether). The shot was taken in RAW.
+
+| Step | Upstream main `767a0063b` | This branch `0e9b8b95f` |
+|---|---|---|
+| Unreadable descriptors | 7: `d100`, `d20d`, `d215`, `d216`, `5011`, `d153`, `d20b`, "dataset ended early" | 0 |
+| Controls described / writable | 31 / 26 | 38 / 31 |
+| Host priority, shot, frame pending | yes | yes |
+| Pending frame | `DSCF0001.raf`, format `b103`, association type 1, 30,592,944 bytes | same |
+| Save | refused: association type 1 | refused: association type 1 |
+| Priority return | refused while the frame stayed on the camera | same |
+
+So the short descriptors are confirmed on hardware, and the emulator's
+38/31 control count matches the camera exactly. The emulator's association
+type (7, on a JPEG) did not match the camera's (1, on a RAF), which led to
+the format-only check above. The refused priority return matches what
+`Tether::release` documents: the camera keeps priority while an unsaved
+frame is pending.
 
 ## Service chord
 
@@ -165,6 +185,26 @@ read `0x12ea`, which is a later event, not the boot-time choice.
    `0x155aa80` posts event `0x12db`. Both sit in the table at `0x17dd8ac`.
    The condition that chooses the service start `0x1562fc0` rather than
    the normal start `0x156343c` is still open.
+
+## Service-mode diagnostic query on a real X-Pro2
+
+With the camera started in service mode, it enumerated as `04cb:ff80`.
+Over the same WebUSB bridge, a session opened without a session ID read
+DeviceInfo and sent the diagnostic query for tag `0x133`. Nothing was read
+from or written to camera memory.
+
+- Product `X-Pro2`, InternalVersion `2.45`.
+- Query `0x133` answered fields `00000000 00080020 00000000 00000000`:
+  base `0x0`, capacity `0x80020`.
+- The session closed normally. The camera left service mode when its
+  battery was removed.
+
+`catalog/firmware/xpro2/5.11/bulk.generated.json` expects `query_base`
+`0x4d40000` (81006592) with capacity `0x80020`. The capacity matches; the
+base does not. The camera answers 0, the value the catalog already records
+for X-T2 4.41, X-T20 2.11 and GFX 50R 3.11. A flash backup would stop at bulk qualification ("Bulk source or
+capacity differs from the located facts") until the maintainers regenerate
+that record with `query_base` 0.
 
 ## Not yet done
 

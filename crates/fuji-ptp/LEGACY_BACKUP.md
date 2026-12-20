@@ -12,6 +12,24 @@ to save the result under a new name. Existing files are never overwritten.
 cargo run -p fujimod-fuji-ptp --example settings_file -- legacy-plan xt3.dat 1 recipe.json
 ```
 
+## X-Pro2: inspection only
+
+`Inspector` also reads X-Pro2 backups (5,628 bytes). The layout comes from one
+owner's file, saved with FUJIFILM X Acquire from an X-Pro2 on firmware 5.11.
+Its C1 and C5 readings were compared with the camera's EDIT/SAVE CUSTOM SETTING
+menus and matched in every mapped field.
+
+- The fields sit at the X100F offsets with the C1 anchor at 3,877, 32 bytes
+  earlier, matching the 32-byte difference in file size. Slots are 256 bytes
+  apart.
+- Slot names start 59 bytes after each anchor and are zero-filled to the end of
+  the 256-byte slot record. The camera's maximum name length is not recorded.
+- The payload starts with a 32-bit word that no sum or CRC-32 tried here
+  reproduces. It may be an integrity check, so `plan_edits` and
+  `plan_with_names` refuse X-Pro2 files and no candidate is produced. Native
+  restore stays refused for this body.
+- WB shifts and the per-slot bytes outside the mapped fields are not decoded.
+
 ```rust,ignore
 let inspector = backup::legacy::Inspector::new(&original)?;
 let plan = inspector.plan_recipe(3, &recipe)?;

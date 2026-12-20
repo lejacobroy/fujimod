@@ -98,6 +98,30 @@ checks read back equal to the update; `[0xea7eb8] = 0x2668000`; the mirror holds
 `0xAA55` at `0x202`, `02 45` at `0x204`, 0 at `0xF7`; every loaded image is in RAM
 where the update puts it.
 
+## On a real X-Pro2 (2026-12-20)
+
+The same capture loop, built to wasm, ran over WebUSB from Chrome on a Mac
+against a physical X-Pro2 5.11 in service mode (`04cb:ff80`):
+
+- The gate write, the code checks and 248-byte reads all passed.
+- These ranges read completely, each matching the SHA-256 in its manifest:
+  `configuration-mirror` (45 s), `bss-0`, `bss-3`, `bss-4`, `bss-6` (69 s), and
+  `bss-5` from `0xe34000` up to `0xfe6000` (`0x1b2000` bytes). Throughput was
+  about 100 KB/s.
+- **The read at `0xfe6000`, inside `bss-5`, never completed.** The USB transfer
+  timed out and the camera stopped answering until its battery was removed. The
+  whole of `bss-5` is therefore not mapped on the camera. The run that avoided
+  that page completed. The rest of `bss-5` (`0xfe6000`-`0x1263000`) was not probed.
+- `[0xea7eb8] = 0x2668000`, as in the emulator. The mirror holds `0xAA55` at
+  `0x202` and `02 45` at `0x204`; `0xF7` reads 1 after the gate write; the reset
+  guard `0xA3` reads 0, untouched.
+- The slots `0xe82144` and `0xe82140` read **0** in service mode too, after the
+  service session opened. So the console or USB initialization does not fill
+  them by the time the session opens.
+
+The dumps contain the body's identity and stay with the owner, outside the
+repository.
+
 Not established:
 
 - **Service entry.** The chord, `04cb:ff80`, the product and version strings and
@@ -106,11 +130,9 @@ Not established:
   as `04cb:02cb`. The descriptor path that returns `0xff80` is identified in
   `research/xpro2/usb-service-entry.md`; the boot condition that selects it is
   not.
-- **The 248-byte read size** is the other published setups' bound; 256 bytes work
-  on the X-T2. Not measured on an X-Pro2.
-- **That reads here are mapped on the camera.** The ranges are firmware-owned memory,
-  and the code checks (the first reads) must pass before any range is read, but no
-  unmapped-read behavior was measured. A read of an unmapped address hangs the
-  session; remove the battery if that happens.
-- The slots `0xe82144`/`0xe82140` are zero at REC in the emulator: something else
-  (the console or USB initialization) fills them, which is what the dump should show.
+- **Whether 256-byte reads work**, as on the X-T2. 248 bytes work on the X-Pro2.
+- **Where the unmapped part of `bss-5` ends**, and whether any other range has
+  unmapped pages: `image-*` and `overlay-bank` were not read. A read of an
+  unmapped address hangs the session; remove the battery if that happens.
+- **What fills the slots `0xe82144`/`0xe82140`.** They are zero at REC in the
+  emulator and in service mode on the camera.

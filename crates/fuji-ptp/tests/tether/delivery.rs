@@ -114,6 +114,46 @@ fn associations_cannot_be_saved_or_deleted_as_stills() {
     });
 }
 
+/// X-Pro2 5.11 marks a tethered still with the ancillary-data association
+/// type (7); it is a file, saved and released like any other still.
+#[test]
+fn an_ancillary_data_still_is_saved() {
+    block_on(async {
+        let data = ObjectInfo {
+            storage: STILL,
+            size: 4,
+            format: 0x3801,
+            association_type: 7,
+            filename: "DSCF0001.jpg".into(),
+            ..Default::default()
+        }
+        .encode()
+        .unwrap();
+        let mut s = session(vec![
+            get(0xd16e, 5),
+            get(0xd207, 2),
+            handles(STILL, &[33]),
+            read(GET_OBJECT_INFO, &[33], data.clone()),
+            read(GET_OBJECT, &[33], vec![42; 4]),
+            read(GET_OBJECT_INFO, &[33], data),
+            call(DELETE_OBJECT, &[33, 0]),
+            get(0xd207, 1),
+        ]);
+        let mut t = Tether::usb(&mut s, timing()).await.unwrap();
+        let mut saved = Vec::new();
+        t.save(33, |info, bytes| {
+            saved = bytes.to_vec();
+            assert_eq!(info.association_type, 7);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(saved, [42; 4]);
+        t.release().await.unwrap();
+        assert!(s.into_inner().into_inner().0.is_empty());
+    });
+}
+
 #[test]
 fn raw_and_jpeg_drain_before_cancellation_or_stop_after_local_failure() {
     block_on(async {

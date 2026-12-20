@@ -17,6 +17,9 @@ use futures_timer::Delay;
 use std::time::Duration;
 
 const ACTION: u32 = 0xd208;
+/// PTP's ancillary-data association type. X-Pro2 5.11 gives it to the
+/// stills it holds for a tethered host, which are otherwise plain files.
+const ANCILLARY_DATA: u16 = 7;
 const STILLS: u32 = 0x10000001;
 const PREVIEWS: u32 = 0x10000002;
 
@@ -442,7 +445,7 @@ impl<'a, T: Transport> Tether<'a, T> {
         }
         let info = self.session.object_info(handle).await?;
         if info.storage != STILLS
-            || info.association_type != 0
+            || !matches!(info.association_type, 0 | ANCILLARY_DATA)
             || crate::media::kind(&info) == crate::media::Kind::Folder
             || matches!(info.size, 0 | u32::MAX)
         {

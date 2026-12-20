@@ -101,8 +101,11 @@ where the update puts it.
 Not established:
 
 - **Service entry.** The chord, `04cb:ff80`, the product and version strings and
-  `0xF7 = 0` come from a physical X-Pro2 5.11. The emulator models no USB, so it
-  cannot start a service session: holding the chord there boots to REC.
+  `0xF7 = 0` come from a physical X-Pro2 5.11. The application-profile emulator
+  now enumerates USB, but holding the chord still boots to REC and enumerates
+  as `04cb:02cb`. The descriptor path that returns `0xff80` is identified in
+  `research/xpro2/usb-service-entry.md`; the boot condition that selects it is
+  not.
 - **The 248-byte read size** is the other published setups' bound; 256 bytes work
   on the X-T2. Not measured on an X-Pro2.
 - **That reads here are mapped on the camera.** The ranges are firmware-owned memory,

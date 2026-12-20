@@ -1660,7 +1660,7 @@ fn nodes(
             json!({ "kind": "usb", "config": {
                 "base": usb.base, "irq": usb.irq_route, "command_ticks": usb.command_ticks,
                 "transaction_ticks": usb.transaction_ticks, "speed": speed,
-            }}),
+            }, "vbus": { "bank": cable.vbus_bank, "pin": cable.vbus_pin }}),
         );
     }
     if let (Some(dram), Some(refresh)) = (&maps.dram_controller, &reset.dram_refresh) {
@@ -3011,6 +3011,10 @@ mod tests {
             json!([[0, 0, 0], [1, 0, 1]])
         );
         assert!(assembly.usb_vbus.is_some());
+        assert_eq!(
+            node(&assembly.devices, "usb")["vbus"],
+            json!({"bank": assembly.usb_vbus.unwrap().0, "pin": assembly.usb_vbus.unwrap().1})
+        );
 
         // CPU side from the catalog: DRAM, its read-only alias and the peripheral window.
         let execution = &assembly.execution;

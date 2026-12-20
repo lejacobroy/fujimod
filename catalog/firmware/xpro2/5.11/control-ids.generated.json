@@ -3979,6 +3979,17 @@
       "electrical": null
     },
     {
+      "id": "debug-6",
+      "event": 6,
+      "debug_key": "POWER",
+      "target": {
+        "kind": "control",
+        "control_id": "power_switch"
+      },
+      "scanner": null,
+      "electrical": null
+    },
+    {
       "id": "debug-7",
       "event": 7,
       "debug_key": "S1",

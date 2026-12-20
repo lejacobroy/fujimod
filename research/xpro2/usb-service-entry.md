@@ -212,7 +212,7 @@ from or written to camera memory.
   battery was removed.
 
 `catalog/firmware/xpro2/5.11/bulk.generated.json` expects `query_base`
-`0x4d40000` (81006592) with capacity `0x80020`. The capacity matches; the
+`0x4d41000` (81006592) with capacity `0x80020`. The capacity matches; the
 base does not. The camera answers 0, the value the catalog already records
 for X-T2 4.41, X-T20 2.11 and GFX 50R 3.11. A flash backup would stop at bulk qualification ("Bulk source or
 capacity differs from the located facts") until the maintainers regenerate

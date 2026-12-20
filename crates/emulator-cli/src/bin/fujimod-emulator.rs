@@ -42,7 +42,7 @@ ACTIONS is a list of timed inputs (catalog/schemas/emulator-actions.generated.sc
 {\"at_ms\": MS} and one of press ({control, hold_ms}), hold ({control}), release ({control}),\n\
 set ({control, position}), gpio ({port, pin, high}), poke ({address, value}),\n\
 power_input ({register, value}), hdmi ({connected: true}), usb ({connected: true}),\n\
-usb_enumerate ({}, XP5: a host enumerates the port and the run prints the descriptors),\n\
+usb_enumerate ({}, XP5 or an application-profile board: a host enumerates the port and the run prints the descriptors),\n\
 ff80_identify ({}) and ff80_read ({address, size, sha256?}) (XP5: right after usb_enumerate, an\n\
 ff80 session reads the device information, then each range in order, and prints its SHA-256),\n\
 adc ({channel, sample}),\n\
@@ -558,15 +558,26 @@ impl Actions {
                 "hdmi actions need an XP5 HDMI transmitter, not {generation}"
             ));
         }
+        // ff80 sessions are served only by the XP5 camera model; an
+        // application-profile board can plug the cable and enumerate.
+        if !is_xp5 && (self.ff80_identify || !self.ff80_reads.is_empty()) {
+            return Err(format!("ff80 actions need an XP5 run, not {generation}"));
+        }
+        let application = generation == "application-profile";
         if !is_xp5
-            && (self.usb_at_ms.is_some()
-                || self.usb_enumerate_at_ms.is_some()
-                || self.ff80_identify
-                || !self.ff80_reads.is_empty())
+            && !application
+            && (self.usb_at_ms.is_some() || self.usb_enumerate_at_ms.is_some())
         {
             return Err(format!(
-                "usb, usb_enumerate and ff80 actions need an XP5 run, not {generation}"
+                "usb and usb_enumerate actions need an XP5 or application-profile run, not {generation}"
             ));
+        }
+        if self.usb_enumerate_at_ms.is_some()
+            && self
+                .usb_at_ms
+                .is_none_or(|at| Some(at) > self.usb_enumerate_at_ms)
+        {
+            return Err("usb_enumerate needs a usb cable plugged in at or before it".into());
         }
         if (self.ff80_identify || !self.ff80_reads.is_empty()) && self.usb_enumerate_at_ms.is_none()
         {
@@ -1284,6 +1295,67 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
     Ok(Outcome { success: true })
 }
 
+fn enumerate_application_usb(started: &mut boot::application::Started) -> Result<(), String> {
+    struct Guest<'a>(&'a mut boot::application::Started);
+    impl fujimod_emulator_session::usb_host::UsbGuest for Guest<'_> {
+        fn session(&self) -> &fujimod_emulator_session::Session {
+            let boot::application::Board::Shared(session) = &self.0.board;
+            session
+        }
+        fn session_mut(&mut self) -> &mut fujimod_emulator_session::Session {
+            let boot::application::Board::Shared(session) = &mut self.0.board;
+            session
+        }
+        fn settle(&mut self) -> Result<(), String> {
+            let now = self.0.progress().1;
+            let slice = (self.0.ticks_per_second / 1000).max(1);
+            let boot::application::Board::Shared(session) = &mut self.0.board;
+            session.run_window(
+                u64::MAX,
+                self.0.quantum,
+                None,
+                Some(now.saturating_add(slice)),
+            )
+        }
+    }
+    let boot::application::Board::Shared(session) = &started.board;
+    let ports = session.usb_ports();
+    let [port] = ports.as_slice() else {
+        return Err(format!("this camera has {} USB ports", ports.len()));
+    };
+    let port = port.clone();
+    let now = started.progress().1;
+    let mut guest = Guest(started);
+    let mut host = fujimod_emulator_session::usb_host::UsbHost::new(
+        &mut guest,
+        &port,
+        Duration::from_secs(30),
+    )?;
+    match host.enumerate() {
+        Ok(found) => {
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            eprintln!(
+                "FUJIMOD usb: enumerated (tick {now}) device={} manufacturer={:?} product={:?} serial_present={}",
+                hex(&found.device),
+                found.manufacturer,
+                found.product,
+                found.serial.is_some()
+            );
+            for (n, configuration) in found.configurations.iter().enumerate() {
+                eprintln!("FUJIMOD usb: configuration[{n}]={}", hex(configuration));
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let boot::application::Board::Shared(session) = &guest.0.board;
+            if let Ok(status) = session.usb_status("usb") {
+                eprintln!("FUJIMOD usb: {status}");
+            }
+            Err(format!("USB enumeration failed: {error}"))
+        }
+    }
+}
+
 fn run_application(mut options: Boot) -> Result<Outcome, String> {
     let run = options.run.clone();
     options.refuse_run(
@@ -1340,6 +1412,8 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
         .as_deref()
         .map(boot::host::read_scene)
         .transpose()?;
+    let mut usb_at = options.actions.usb_at_ms;
+    let mut usb_enumerate_at = options.actions.usb_enumerate_at_ms;
     let mut adc_events = {
         let mut scheduled = options.actions.adcs.clone();
         scheduled.sort_by_key(|event| event.0);
@@ -1429,8 +1503,9 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     let mut sequences = BTreeMap::new();
     let mut state = started.run_with(instructions, duration, |board| {
         let (counts, now) = board.progress();
+        let ticks_per_second = board.ticks_per_second;
         let deadline =
-            |delay| start.saturating_add(boot::host::duration_ticks(delay, board.ticks_per_second));
+            |delay| start.saturating_add(boot::host::duration_ticks(delay, ticks_per_second));
         let mut next_key = None;
         while let Some((delay, wire, pressed)) = keys.front() {
             let at = deadline(*delay);
@@ -1467,6 +1542,24 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             }
             board.board.power_input(input.register, input.value)?;
             power_inputs.pop_front();
+        }
+        if let Some(at_ms) = usb_at {
+            let at = deadline(Duration::from_millis(at_ms));
+            if at <= now {
+                let boot::application::Board::Shared(session) = &mut board.board;
+                boot::plug_usb_cable(session, true)?;
+                eprintln!("FUJIMOD usb: cable plugged in (tick {now})");
+                usb_at = None;
+            }
+        }
+        if usb_at.is_none()
+            && let Some(at_ms) = usb_enumerate_at
+        {
+            let at = deadline(Duration::from_millis(at_ms));
+            if at <= now {
+                enumerate_application_usb(board)?;
+                usb_enumerate_at = None;
+            }
         }
         let mut next_adc = None;
         while let Some(&(delay, channel, sample)) = adc_events.front() {
@@ -2104,8 +2197,8 @@ mod tests {
         assert!(Actions::from_list(&misaligned.0).is_err());
     }
 
-    /// The USB cable and the host's enumeration are XP5 actions, each given once,
-    /// and only plugging the cable in is modeled.
+    /// The USB cable and the host's enumeration are XP5 and application-profile
+    /// actions, each given once, and only plugging the cable in is modeled.
     #[test]
     fn usb_actions_are_xp5_actions_given_once() {
         let list = |value: serde_json::Value| {
@@ -2121,10 +2214,10 @@ mod tests {
         let error = usb
             .refuse("EXR II", false, false, false, false)
             .unwrap_err();
-        assert!(error.contains("usb, usb_enumerate"), "{error}");
+        assert!(error.contains("usb and usb_enumerate"), "{error}");
         assert!(
             usb.refuse("application-profile", false, true, true, true)
-                .is_err()
+                .is_ok()
         );
         for refused in [
             serde_json::json!([{"at_ms": 0, "usb": {"connected": false}}]),

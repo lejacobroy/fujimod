@@ -1,0 +1,92 @@
+# X-Pro2 5.11 USB enumeration and service entry
+
+Findings from the application-profile emulator and from `FWUP0008.DAT`
+(SHA-256 `6f9792e53a776ee116732a6df4425b0f5393ad2f53655f573924afe9c61dc54d`).
+Addresses are the running firmware's, except stage 2, which is linked at 0
+and stored at NOR offset `0x20000` in the inverted update.
+
+## What the emulator now does
+
+An application-profile run can plug the USB cable and enumerate the port.
+The X-Pro2 reaches REC, the DWC3 controller comes up, and a normal boot
+enumerates as `04cb:02cb` (`USB PTP Camera`). `GetDeviceInfo` and
+`OpenSession` answer.
+
+Two emulator changes made that possible:
+
+- Timer pulses whose GIC line is disabled are no longer timeline deadlines.
+  X-Pro2 5.11 programs timer channel 13 for a 12-tick period and leaves IRQ
+  61 disabled, which previously stalled guest time around 10.6 s.
+- The USB node records the cable VBUS GPIO, and plugging the cable raises
+  that contact together with the DWC3 link.
+
+## Service chord
+
+The published chord is focus stick up (`8DIR_U`) plus shutter fully pressed
+(`S2`) at power-on. Holding `8DIR_U`, `S1` and `S2` from 0 ms leaves those
+contacts pressed in the GPIO input words at the end of a 16 s boot: bank 0
+bits 0 and 1 low, bank 13 bit 3 low. The camera still reaches REC and
+enumerates as `04cb:02cb`. Holding the selector `UP` instead of `8DIR_U`
+does the same.
+
+So the chord is electrically visible, and the application-profile start
+still chooses the normal USB identity.
+
+## How the firmware chooses the USB identity
+
+The stock device descriptors at `0x18c6000` and `0x18c6014` already carry
+product `0xff80`. On a normal enumeration the firmware returns the second
+descriptor and patches `idVendor`, `idProduct`, `bcdDevice` and the string
+indexes from configuration bytes. The observed normal descriptor was:
+
+```
+1201000200000040cb04cb02110500020301
+```
+
+`0x14011b8` returns the unpatched `0xff80` descriptor only when its mode
+argument is 3. That argument is the byte at `0x18e3740`, copied from
+`0x1b28ee4`. A normal boot leaves both bytes at 2.
+
+Forcing those two bytes to 3 immediately before enumeration, after the
+firmware had already started USB mode 2, changed the returned descriptors
+to the service ones:
+
+```
+device         1201000200000040cb0480ff000100000001
+configuration  09022700010100c0190904000003ff21ff00070501020002010705810200020007058203080004
+```
+
+That proves the descriptor path. It does not start a service session: the
+firmware had already opened USB mode 2, and the service command slots were
+not exercised.
+
+USB mode 3 is started by `0x1562fc0`, which calls `0x14050ac` with mode 3.
+USB mode 2 is started by `0x156343c` with mode 2. Those functions sit in
+tables reached from the dispatcher `0x1561a14`. The event loop `0x1562f14`
+reads a halfword at `0x1c0f050` and `0x15621c8` maps event codes onto
+dispatcher indexes. At the 12 s enumeration of a chord boot that halfword
+read `0x12ea`, which is a later event, not the boot-time choice.
+
+## Two open tracks
+
+1. **Stage 2 handoff.** The application-profile start begins at kernel
+   entry `0x57978` and skips stage 2. Stage 2 passes handoff `0x1ac28` in
+   r1; kernel `0x58b54` copies `0x5c0` bytes to `0x7f3dc`. The declared
+   handoff fills the power-on cause at `+0x140` and ADC samples from
+   `+0x188`. Stage 2 also writes a boot-media byte at `+0x5bc` from
+   `0xa734`, and `0xb95308` reads that byte. The notes in
+   [`notes/stage2-handoff.md`](notes/stage2-handoff.md) found that stage 2
+   records the chord only as raw GPIO words and decodes no service flag.
+
+2. **Boot USB-mode selector.** `0x155aa48` posts event `0x12dc` and
+   `0x155aa80` posts event `0x12db`. Both sit in the table at `0x17dd8ac`.
+   The condition that chooses the service start `0x1562fc0` rather than
+   the normal start `0x156343c` is still open.
+
+## Not yet done
+
+- A boot that enumerates as `04cb:ff80` because the firmware itself chose
+  service mode.
+- Service commands `0x1a0002` and `0x200001` on that session.
+- Filling the service command slots `0xe82144` and `0xe82140`, which stay
+  zero in REC.

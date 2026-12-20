@@ -45,6 +45,9 @@ power_input ({register, value}), hdmi ({connected: true}), usb ({connected: true
 usb_enumerate ({}, XP5 or an application-profile board: a host enumerates the port and the run prints the descriptors),\n\
 ff80_identify ({}) and ff80_read ({address, size, sha256?}) (XP5: right after usb_enumerate, an\n\
 ff80 session reads the device information, then each range in order, and prints its SHA-256),\n\
+ptp_session ({}, an application-profile board: right after usb_enumerate, a read-only PTP session\n\
+prints the device information, storages, objects, the first file's thumbnail and contents, and\n\
+every listed property's value),\n\
 adc ({channel, sample}),\n\
 picture (a picture spec, as\n\
 the description's picture), picture_ev (stops) or picture_focus (N, N% or none).\n\
@@ -432,6 +435,7 @@ struct Actions {
     ff80_identify: bool,
     /// `(address, size, expected sha256)`, in order.
     ff80_reads: Vec<(u32, u32, Option<String>)>,
+    ptp_session: bool,
 }
 
 impl Actions {
@@ -525,6 +529,11 @@ impl Actions {
                         return Err("ff80_identify is given once".into());
                     }
                 }
+                ActionInput::PtpSession(_) => {
+                    if std::mem::replace(&mut built.ptp_session, true) {
+                        return Err("ptp_session is given once".into());
+                    }
+                }
                 ActionInput::UsbEnumerate(_) => {
                     if built.usb_enumerate_at_ms.replace(at).is_some() {
                         return Err("the USB port is enumerated once".into());
@@ -582,6 +591,14 @@ impl Actions {
         if (self.ff80_identify || !self.ff80_reads.is_empty()) && self.usb_enumerate_at_ms.is_none()
         {
             return Err("ff80 actions follow a usb_enumerate action".into());
+        }
+        if self.ptp_session && !application {
+            return Err(format!(
+                "ptp_session needs an application-profile run, not {generation}"
+            ));
+        }
+        if self.ptp_session && self.usb_enumerate_at_ms.is_none() {
+            return Err("ptp_session follows a usb_enumerate action".into());
         }
         if !power && !self.power.is_empty() {
             return Err(format!(
@@ -1295,7 +1312,10 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
     Ok(Outcome { success: true })
 }
 
-fn enumerate_application_usb(started: &mut boot::application::Started) -> Result<(), String> {
+fn enumerate_application_usb(
+    started: &mut boot::application::Started,
+    ptp: bool,
+) -> Result<(), String> {
     struct Guest<'a>(&'a mut boot::application::Started);
     impl fujimod_emulator_session::usb_host::UsbGuest for Guest<'_> {
         fn session(&self) -> &fujimod_emulator_session::Session {
@@ -1344,7 +1364,14 @@ fn enumerate_application_usb(started: &mut boot::application::Started) -> Result
             for (n, configuration) in found.configurations.iter().enumerate() {
                 eprintln!("FUJIMOD usb: configuration[{n}]={}", hex(configuration));
             }
-            Ok(())
+            if !ptp {
+                return Ok(());
+            }
+            let configuration = found
+                .configurations
+                .first()
+                .ok_or("the USB device has no configuration")?;
+            ptp_client::run(&mut host, configuration).map_err(|error| format!("ptp: {error}"))
         }
         Err(error) => {
             let boot::application::Board::Shared(session) = &guest.0.board;
@@ -1557,7 +1584,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
         {
             let at = deadline(Duration::from_millis(at_ms));
             if at <= now {
-                enumerate_application_usb(board)?;
+                enumerate_application_usb(board, options.actions.ptp_session)?;
                 usb_enumerate_at = None;
             }
         }
@@ -2282,6 +2309,43 @@ mod tests {
         }
     }
 
+    /// A PTP session is an application-profile action given once, served
+    /// right after the enumeration.
+    #[test]
+    fn a_ptp_session_follows_an_application_enumeration() {
+        let list = |value: serde_json::Value| {
+            let list: fujimod_camera::Actions = serde_json::from_value(value).unwrap();
+            Actions::from_list(&list.0)
+        };
+        let ptp = list(serde_json::json!([
+            {"at_ms": 5000, "usb": {"connected": true}},
+            {"at_ms": 13500, "usb_enumerate": {}},
+            {"at_ms": 13500, "ptp_session": {}}
+        ]))
+        .unwrap();
+        assert!(ptp.ptp_session);
+        assert!(
+            ptp.refuse("application-profile", false, true, true, true)
+                .is_ok()
+        );
+        let error = ptp.refuse("XP5", true, false, true, false).unwrap_err();
+        assert!(error.contains("ptp_session"), "{error}");
+        let alone = list(serde_json::json!([{"at_ms": 0, "ptp_session": {}}])).unwrap();
+        let error = alone
+            .refuse("application-profile", false, true, true, true)
+            .unwrap_err();
+        assert!(error.contains("usb_enumerate"), "{error}");
+        let twice = list(serde_json::json!([
+            {"at_ms": 0, "ptp_session": {}},
+            {"at_ms": 0, "ptp_session": {}}
+        ]));
+        assert!(twice.is_err());
+        let options: Result<fujimod_camera::Actions, _> = serde_json::from_value(
+            serde_json::json!([{"at_ms": 0, "ptp_session": {"objects": 4}}]),
+        );
+        assert!(options.is_err());
+    }
+
     #[test]
     fn a_boot_refuses_the_open_only_camera_fields() {
         for field in ["boot", "snapshot", "hold"] {
@@ -2660,5 +2724,310 @@ mod ff80_client {
         let (link, requests) = channel();
         run.usb_client = Some(requests);
         std::thread::spawn(move || futures_lite::future::block_on(identify(link, reads)))
+    }
+}
+
+/// A read-only PTP session over an application-profile board's emulated USB
+/// port, in the order a desktop host opens a camera: device information
+/// before the session, then storages, objects, the first file's thumbnail and
+/// contents, and device property values.
+mod ptp_client {
+    use fujimod_emulator_session::usb_host::UsbHost;
+    use fujimod_ptp::{Session, UsbPipe, UsbTransport};
+
+    /// Object information read per run, enough to see a card's layout.
+    const OBJECT_INFOS: usize = 32;
+    /// Bytes of a property value printed in hex.
+    const VALUE_BYTES: usize = 32;
+
+    /// The still-image interface's bulk endpoints in a configuration descriptor.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct StillImage {
+        pub configuration: u8,
+        pub interface: u8,
+        pub bulk_out: u8,
+        pub bulk_in: u8,
+        pub packet: usize,
+    }
+
+    pub(super) fn still_image(configuration: &[u8]) -> Result<StillImage, String> {
+        if configuration.len() < 9 || configuration[1] != 2 {
+            return Err("invalid configuration descriptor".into());
+        }
+        let value = configuration[5];
+        let mut interface = None;
+        let (mut bulk_out, mut bulk_in, mut packet) = (None, None, None);
+        let mut rest = configuration;
+        while let [length, kind, ..] = *rest {
+            let length = usize::from(length);
+            if length < 2 || length > rest.len() {
+                return Err("truncated descriptor in the configuration".into());
+            }
+            let descriptor = &rest[..length];
+            match kind {
+                // Interface: class 6 (still image), subclass 1, protocol 1.
+                4 if length >= 9 => {
+                    if interface.is_some() && bulk_out.is_some() && bulk_in.is_some() {
+                        break;
+                    }
+                    interface = (descriptor[5..8] == [6, 1, 1]).then_some(descriptor[2]);
+                    (bulk_out, bulk_in) = (None, None);
+                }
+                // Endpoint, bulk transfer type.
+                5 if length >= 7 && interface.is_some() && descriptor[3] & 3 == 2 => {
+                    let size = usize::from(u16::from_le_bytes([descriptor[4], descriptor[5]]));
+                    if descriptor[2] & 0x80 == 0 {
+                        bulk_out = Some(descriptor[2]);
+                    } else {
+                        bulk_in = Some(descriptor[2]);
+                    }
+                    if packet.is_some_and(|known| known != size) {
+                        return Err("the bulk endpoints differ in packet size".into());
+                    }
+                    packet = Some(size);
+                }
+                _ => {}
+            }
+            rest = &rest[length..];
+        }
+        match (interface, bulk_out, bulk_in, packet) {
+            (Some(interface), Some(bulk_out), Some(bulk_in), Some(packet)) if packet > 0 => {
+                Ok(StillImage {
+                    configuration: value,
+                    interface,
+                    bulk_out,
+                    bulk_in,
+                    packet,
+                })
+            }
+            _ => Err("no still-image interface with a bulk endpoint pair".into()),
+        }
+    }
+
+    struct Pipe<'h, 'a> {
+        host: &'h mut UsbHost<'a>,
+        endpoints: &'h StillImage,
+    }
+
+    impl UsbPipe for Pipe<'_, '_> {
+        async fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+            if bytes.is_empty() {
+                return self.host.bulk_out_zero_length(self.endpoints.bulk_out);
+            }
+            self.host.bulk_out(self.endpoints.bulk_out, bytes).map(drop)
+        }
+        async fn read(&mut self, maximum: usize) -> Result<Vec<u8>, String> {
+            self.host.bulk_in(self.endpoints.bulk_in, maximum)
+        }
+        fn packet_size(&self) -> usize {
+            self.endpoints.packet
+        }
+    }
+
+    /// PTP's object format for a folder.
+    const ASSOCIATION: u16 = 0x3001;
+
+    fn digest(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex(&sha2::Sha256::digest(bytes))
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn codes(codes: &[u16]) -> String {
+        codes
+            .iter()
+            .map(|code| format!("{code:04x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub(super) fn run(host: &mut UsbHost<'_>, configuration: &[u8]) -> Result<(), String> {
+        let endpoints = still_image(configuration)?;
+        eprintln!(
+            "FUJIMOD ptp: interface {} bulk out {:#04x} in {:#04x}, {} byte packets",
+            endpoints.interface, endpoints.bulk_out, endpoints.bulk_in, endpoints.packet
+        );
+        // SET_CONFIGURATION.
+        host.control_out([0, 9, endpoints.configuration, 0, 0, 0, 0, 0], &[])?;
+        futures_lite::future::block_on(session(host, &endpoints)).map_err(|e| e.to_string())
+    }
+
+    async fn session(host: &mut UsbHost<'_>, endpoints: &StillImage) -> fujimod_ptp::Result<()> {
+        let transport = UsbTransport::new(Pipe { host, endpoints });
+        // A host reads the device information outside any session first.
+        let mut probe = Session::attached(transport, 0);
+        let info = probe.device_info().await?;
+        eprintln!(
+            "FUJIMOD ptp: device info standard {:#06x} vendor {:#010x} v{} {:?} mode {:#06x} manufacturer {:?} model {:?} version {:?} serial_present={}",
+            info.standard_version,
+            info.vendor_extension_id,
+            info.vendor_extension_version,
+            info.vendor_extension_description,
+            info.functional_mode,
+            info.manufacturer,
+            info.model,
+            info.device_version,
+            !info.serial_number.is_empty()
+        );
+        eprintln!("FUJIMOD ptp: operations {}", codes(&info.operations));
+        eprintln!("FUJIMOD ptp: events {}", codes(&info.events));
+        eprintln!("FUJIMOD ptp: properties {}", codes(&info.properties));
+        eprintln!(
+            "FUJIMOD ptp: capture formats {} image formats {}",
+            codes(&info.capture_formats),
+            codes(&info.image_formats)
+        );
+        let mut session = Session::open(probe.into_inner()).await?;
+        eprintln!("FUJIMOD ptp: session 1 open");
+        let storages = session.storage_ids().await?;
+        eprintln!("FUJIMOD ptp: storages {storages:08x?}");
+        let mut handles = Vec::new();
+        for &storage in &storages {
+            match session.storage_info(storage).await {
+                Ok(storage_info) => eprintln!(
+                    "FUJIMOD ptp: storage {storage:#010x} type {:#06x} filesystem {:#06x} access {:#06x} capacity {} free {} free_images {} description {:?} label {:?}",
+                    storage_info.storage_type,
+                    storage_info.filesystem_type,
+                    storage_info.access,
+                    storage_info.capacity,
+                    storage_info.free_bytes,
+                    storage_info.free_images,
+                    storage_info.description,
+                    storage_info.volume_label
+                ),
+                Err(error) => eprintln!("FUJIMOD ptp: storage {storage:#010x} info: {error}"),
+            }
+            match session.handles(storage, 0, 0).await {
+                Ok(found) => {
+                    eprintln!(
+                        "FUJIMOD ptp: storage {storage:#010x} holds {} objects",
+                        found.len()
+                    );
+                    handles.extend(found);
+                }
+                Err(error) => eprintln!("FUJIMOD ptp: storage {storage:#010x} handles: {error}"),
+            }
+        }
+        let mut first_file = None;
+        for &handle in handles.iter().take(OBJECT_INFOS) {
+            match session.object_info(handle).await {
+                Ok(object) => {
+                    if first_file.is_none() && object.format != ASSOCIATION {
+                        first_file = Some((handle, object.size));
+                    }
+                    eprintln!(
+                        "FUJIMOD ptp: object {handle:#010x} {:?} format {:#06x} size {} parent {:#010x} association {:#06x} {}x{} captured {:?}",
+                        object.filename,
+                        object.format,
+                        object.size,
+                        object.parent,
+                        object.association_type,
+                        object.width,
+                        object.height,
+                        object.capture_date
+                    )
+                }
+                Err(error) => eprintln!("FUJIMOD ptp: object {handle:#010x} info: {error}"),
+            }
+        }
+        if let Some((handle, size)) = first_file {
+            match session.thumbnail(handle).await {
+                Ok(thumbnail) => eprintln!(
+                    "FUJIMOD ptp: object {handle:#010x} thumbnail {} bytes sha256={}",
+                    thumbnail.len(),
+                    digest(&thumbnail)
+                ),
+                Err(error) => eprintln!("FUJIMOD ptp: object {handle:#010x} thumbnail: {error}"),
+            }
+            let object = session.object(handle).await?;
+            eprintln!(
+                "FUJIMOD ptp: object {handle:#010x} transferred {} bytes sha256={}",
+                object.len(),
+                digest(&object)
+            );
+            if object.len() != size as usize {
+                return Err(fujimod_ptp::Error::Protocol(format!(
+                    "object {handle:#010x} sent {} bytes, its information says {size}",
+                    object.len()
+                )));
+            }
+        }
+        let (mut read, mut refused) = (0, 0);
+        for &property in &info.properties {
+            match session
+                .call(fujimod_ptp::GET_DEVICE_PROP_VALUE, &[property.into()], None)
+                .await
+            {
+                Ok(reply) => {
+                    read += 1;
+                    let shown = &reply.data[..reply.data.len().min(VALUE_BYTES)];
+                    let more = if reply.data.len() > VALUE_BYTES {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "FUJIMOD ptp: property {property:#06x} = {}{more} ({} bytes)",
+                        hex(shown),
+                        reply.data.len()
+                    );
+                }
+                Err(fujimod_ptp::Error::Response { code, .. }) => {
+                    refused += 1;
+                    eprintln!("FUJIMOD ptp: property {property:#06x} refused {code:#06x}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        eprintln!(
+            "FUJIMOD ptp: {read} property values read, {refused} refused, of {}",
+            info.properties.len()
+        );
+        session.close().await?;
+        eprintln!("FUJIMOD ptp: session closed");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The X-Pro2 5.11 configuration descriptor the emulator enumerates.
+        const XPRO2: &str =
+            "09022700010100c01909040000030601010007050102000201070581020002000705820320000b";
+
+        fn bytes(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn the_still_image_interface_has_a_bulk_pair() {
+            assert_eq!(
+                still_image(&bytes(XPRO2)).unwrap(),
+                StillImage {
+                    configuration: 1,
+                    interface: 0,
+                    bulk_out: 0x01,
+                    bulk_in: 0x81,
+                    packet: 512,
+                }
+            );
+        }
+
+        #[test]
+        fn a_configuration_without_still_image_is_refused() {
+            // The same descriptor with the interface class changed to vendor.
+            let mut vendor = bytes(XPRO2);
+            vendor[14] = 0xff;
+            assert!(still_image(&vendor).is_err());
+            assert!(still_image(&bytes(XPRO2)[..20]).is_err());
+            assert!(still_image(&[9, 2]).is_err());
+        }
     }
 }

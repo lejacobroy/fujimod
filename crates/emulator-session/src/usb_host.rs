@@ -179,6 +179,14 @@ impl<'a> UsbHost<'a> {
         Ok(data.len())
     }
 
+    /// Send a zero-length packet, which ends an OUT transfer that filled its
+    /// last packet.
+    pub fn bulk_out_zero_length(&mut self, endpoint: u8) -> Result<(), String> {
+        self.wait(UsbHostWait::OutTaken(endpoint))?;
+        self.input(|port, cx| port.host_out(cx, endpoint, &[]))?;
+        self.wait(UsbHostWait::OutTaken(endpoint))
+    }
+
     /// Read up to `length` bytes; a short packet ends the transfer.
     pub fn bulk_in(&mut self, endpoint: u8, length: usize) -> Result<Vec<u8>, String> {
         if length == 0 {

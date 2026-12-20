@@ -394,6 +394,12 @@ pub enum ActionInput {
     /// After the ff80 identification, read a physical memory range over ff80
     /// and report its SHA-256 (compared with `sha256` when given).
     Ff80Read(Ff80Read),
+    /// After the enumeration of an application-profile board, configure the
+    /// device and run a read-only PTP session on its still-image interface:
+    /// GetDeviceInfo, OpenSession, storages, object information, the first
+    /// file's thumbnail and contents, every listed device property's value,
+    /// CloseSession.
+    PtpSession(PtpSession),
 }
 
 /// A key press and its hold.
@@ -495,6 +501,12 @@ pub struct UsbEnumerate {}
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Ff80Identify {}
+
+/// A read-only PTP session right after the USB enumeration; it takes no options.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PtpSession {}
 
 /// A memory range read over ff80.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

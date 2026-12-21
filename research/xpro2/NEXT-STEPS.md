@@ -3,11 +3,17 @@
 ## Physical X-Pro2 qualification remains open
 
 The next physical milestone is identification, not flashing. No body was
-connected during the work represented by this handoff. Do not mistake the
+connected during the work represented by this handoff; a later session
+identified one body over USB (step 1 below). Do not mistake the
 reference X-T2 ROM, a modified SD image or the original DAT for a proven
 X-Pro2 recovery path.
 
-1. Identify the model and firmware using the maintained service tools.
+1. Identify the model and firmware using the maintained service tools. Done
+   on one body on 2026-12-20 (InternalVersion 2.45, service query base 0,
+   capacity `0x80020`), with a read-only RAM capture; see
+   [usb-service-entry.md](usb-service-entry.md) and
+   [service-ram-vs-emulator.md](service-ram-vs-emulator.md). No ROM read was
+   made.
 2. Obtain two bounded reads of the candidate 32 KiB ROM window, with reviewed
    debug prerequisites and explicit user authorization for any configuration
    change. The ordinary fffw RAM command enables a RAM debug flag first; it is

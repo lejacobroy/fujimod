@@ -101,18 +101,14 @@ fn focus_steps(model: &str, mode: u16, actions: &[u16]) -> Vec<Exchange> {
 fn focus_and_unlock_follow_model_mode_and_reported_status() {
     block_on(async {
         for (model, mode, start, stop) in [
-            ("X-Pro2", 0x8001, 0x9100, 1),
+            ("X-Pro2", 0x8001, 0x0200, 4),
             ("GFX100RF", 0x8002, 0x9300, 5),
             ("GFX100RF", 1, 0xa000, 6),
         ] {
             let mut steps = focus_steps(model, mode, &[start, stop]);
             steps.extend([set(0xd208, start), capture()]);
-            let expected = if model == "X-Pro2" {
-                FocusResult::Unconfirmed
-            } else {
-                steps.extend([get(0xd209, 1), get(0xd209, 2)]);
-                FocusResult::Locked
-            };
+            steps.extend([get(0xd209, 1), get(0xd209, 2)]);
+            let expected = FocusResult::Locked;
             steps.extend([set(0xd208, stop), capture(), get(0xd207, 1)]);
             let mut s = session(steps);
             let mut t = Tether::usb(&mut s, timing()).await.unwrap();

@@ -2,6 +2,7 @@
 use super::{ACTION, Control, DataType, Error, Held, Result, Tether, Transport, Value, read16};
 use crate::focus::Cell;
 use fujimod_ptp::{Property, PropertyForm, SET_DEVICE_PROP_VALUE};
+use futures_timer::Delay;
 
 /// Signed grid position and the camera's current AF size code.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -150,7 +151,10 @@ impl<T: Transport> Tether<'_, T> {
         let mode = read16(self.session, Control::FocusMode).await?;
         let (start, stop) = match mode {
             1 => (0xa000, 6),
-            0x8001 | 0x8002 if x_pro2 => (0x9100, 1),
+            // libgphoto2 lists 0x9100/1 for the X-Pro2, but a real X-Pro2 on
+            // 5.11 answers 0x2002 to it outside live view. Its half press
+            // focuses and reports AF status like the other models.
+            0x8001 | 0x8002 if x_pro2 => (0x0200, 4),
             0x8001 | 0x8002 if !model.trim().is_empty() => (0x9300, 5),
             _ => {
                 return Err(Error::Protocol(
@@ -167,11 +171,11 @@ impl<T: Transport> Tether<'_, T> {
             return Err(Error::Protocol("autofocus gesture pair unavailable".into()));
         }
         self.start(Held::Autofocus(stop), start).await?;
-        let status = if x_pro2 {
-            Ok(FocusResult::Unconfirmed)
-        } else {
-            self.wait_focus().await
-        };
+        if start == 0x0200 {
+            // As half_press: the status still shows the previous cycle at first.
+            Delay::new(self.timing.settle).await;
+        }
+        let status = self.wait_focus().await;
         match (status, self.let_go().await) {
             (Err(cause), Err(cleanup)) => Err(Error::Protocol(format!(
                 "{cause}. Autofocus release also failed: {cleanup}"

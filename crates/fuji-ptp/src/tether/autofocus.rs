@@ -1,5 +1,7 @@
 //! Fujifilm tether focus commands. See the protocol references in README.md.
-use super::{ACTION, Control, DataType, Error, Held, Result, Tether, Transport, Value, read16};
+use super::{
+    ACTION, Control, DataType, Error, Held, LiveView, Result, Tether, Transport, Value, read16,
+};
 use crate::focus::Cell;
 use fujimod_ptp::{Property, PropertyForm, SET_DEVICE_PROP_VALUE};
 use futures_timer::Delay;
@@ -148,12 +150,27 @@ impl<T: Transport> Tether<'_, T> {
         }
         let model = self.session.device_info().await?.model;
         let x_pro2 = model.trim() == "X-Pro2";
+        // A real X-Pro2 on 5.11 answers 0x2002 to InitiateCapture after every
+        // gesture it advertises (0x0200, 0x9100, 0x9000 and their unlocks)
+        // while live view runs. Refuse before pressing a button that could
+        // then not be released.
+        if x_pro2 && self.live != LiveView::Off {
+            return Err(Error::Protocol(
+                "the X-Pro2 cannot autofocus during live view; stop it first".into(),
+            ));
+        }
         let mode = read16(self.session, Control::FocusMode).await?;
         let (start, stop) = match mode {
+            // Outside live view the same camera also refused 0xa000 and 6.
+            1 if x_pro2 => {
+                return Err(Error::Protocol(
+                    "the X-Pro2 offers no instant AF in manual focus over USB".into(),
+                ));
+            }
             1 => (0xa000, 6),
-            // libgphoto2 lists 0x9100/1 for the X-Pro2, but a real X-Pro2 on
-            // 5.11 answers 0x2002 to it outside live view. Its half press
-            // focuses and reports AF status like the other models.
+            // libgphoto2 lists 0x9100/1 for the X-Pro2, which the camera
+            // refused too. Its half press focuses and reports AF status
+            // like the other models.
             0x8001 | 0x8002 if x_pro2 => (0x0200, 4),
             0x8001 | 0x8002 if !model.trim().is_empty() => (0x9300, 5),
             _ => {

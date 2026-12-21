@@ -12,7 +12,7 @@ to save the result under a new name. Existing files are never overwritten.
 cargo run -p fujimod-fuji-ptp --example settings_file -- legacy-plan xt3.dat 1 recipe.json
 ```
 
-## X-Pro2: inspection only
+## X-Pro2: inspection and unchanged restore
 
 `Inspector` also reads X-Pro2 backups (5,628 bytes). The layout comes from one
 owner's file, saved with FUJIFILM X Acquire from an X-Pro2 on firmware 5.11.
@@ -30,8 +30,12 @@ menus and matched in every mapped field.
   of current shooting state ahead of the slots, yet kept the same first word.
   So the word is not a check over the whole payload. It may still protect the
   slot records, which did not change, so `plan_edits` and
-  `plan_with_names` still refuse X-Pro2 files and no candidate is produced. Native
-  restore stays refused for this body.
+  `plan_with_names` still refuse X-Pro2 files and no candidate is produced.
+- An unchanged download can be restored through `RestoreRequest::Original`. On a real
+  X-Pro2 5.11 in USB RAW CONV./BACKUP RESTORE, a fresh session uploaded the
+  file it had just downloaded with the same SendObjectInfo and SendObject as
+  `backup::restore`. The camera accepted both, and a download after a power
+  cycle was identical byte for byte. Edited files stay refused.
 - WB shifts and the per-slot bytes outside the mapped fields are not decoded.
 
 ```rust,ignore

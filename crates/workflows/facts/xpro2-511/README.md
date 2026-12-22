@@ -19,6 +19,7 @@ guard and needs the facts this capture exists to find.
 | `service-capture.inputs.json` | by hand: identity and entry the camera reports, the gate, the anchors, and where each came from (`basis`) |
 | `service-capture.generated.json` | `scripts/locators/xpp_service_capture.py` |
 | `service-capture-ranges.generated.json` | the same script: the memory the update itself lays out |
+| `service-capture-reads.json` | by hand: which of those ranges the camera read completely, and where a read stopped; `scripts/locators/xpp_state.py` keeps only these in `catalog/firmware/xpro2/5.11/state.generated.json` |
 
 Regenerate (or `--check`) with the X-Pro2 5.11 update `FWUP0008.DAT`
 (SHA-256 `6f9792e5…61dc54d`) and `fujimod-decompress`

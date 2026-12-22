@@ -3,6 +3,7 @@
   "schema": 1,
   "id": "xpro2",
   "soc_id": "xpp",
+  "dram_bytes": 1073741824,
   "hardware": {
     "board": {
       "block_overrides": [
@@ -38,7 +39,7 @@
           }
         }
       ],
-      "dram_basis": "The application profile uses the firmware's address space. Installed DRAM capacity is unknown.",
+      "dram_basis": "Declared discovery input from firmware, not measured: X-Pro2 5.11 section 5 0xba9620 sets the attribute of 0x1263000-0x3fffffff to 3, the value 0xba95c0 and 0xba95f0 give its own read-write data and bss at 0xe1e000-0x1263000, so the firmware uses RAM up to 1 GiB; the same instructions are X-T2 4.41 0xcf8200 and X-T20 2.11 0xceb5b8. The translation table the stock code builds at 0x108000 (emulator, REC) maps 0x0-0x3fffffff as cacheable normal memory and 0x40000000-0x7fffffff as non-cacheable supersections, the window X-H1 2.15 showed to alias the same 1 GiB, and the firmware keeps buffers up to 0x3f590000 at REC. RAM population and the camera's own table are not read.",
       "encoders": [
         {
           "name": "controls-encoder-front",

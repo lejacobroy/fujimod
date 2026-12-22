@@ -30,8 +30,14 @@ offsets out of a disassembly:
   follows two configuration bytes, or is stored on some paths only, stops the
   locator.
 - The writer is the routine that copies the main defaults' RAM to the record
-  buffer. Its own byte stores after the defaults are the stamp field; the rest
-  up to the parity stays as the buffer starts, erased (0xff).
+  buffer. Its own byte stores after the defaults are the stamp field. It
+  leaves the rest up to the parity as the buffer holds it: a new record holds
+  the byte the initializer fills it with (the routine that builds the defaults
+  address, fills a whole record with one byte and copies the defaults into
+  it), so the field is that fill. Routines that store into those bytes later
+  are named in the field's basis; their values are the running camera's, not
+  fixed. X-Pro2 5.11 records from a used camera hold such values at
+  +0xf58..+0xf77 (research/xpro2/service-ram-vs-emulator.md).
 
 The derived fields and the main record fields from the end of the defaults to
 the parity are replaced; the rest of the record is kept. Requires
@@ -52,12 +58,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from xpp_arm import STACK, Cpu, Unsupported, function_start, movw_movt_sites
+from xpp_arm import (
+    STACK,
+    Cpu,
+    Unsupported,
+    function_start,
+    imm12,
+    movw_movt_sites,
+    movw_value,
+)
 from xpp_image import ROOT, Image
 from xpp_settings import record_folder, verified
 
 ERASED = 0xFF
 LIMIT = 50_000
+ROUTINE_LIMIT = 0x2000
 
 
 class Run:
@@ -330,6 +345,84 @@ def located(image: Image, record: dict) -> tuple[list[dict], list[dict]]:
     return derived, writer_fields(image, main, defaults)
 
 
+def constant_calls(image: Image, start: int) -> list[tuple[int, list[int | None]]]:
+    """Every BL from `start` to the routine's last return, with r0-r2 where the
+    instructions before it set them to constants (MOV/MOVW/MOVT, ADD/SUB of an
+    immediate, MOV of a register), read in address order."""
+    calls = []
+    known: dict[int, int] = {}
+    for address in range(start, start + ROUTINE_LIMIT, 4):
+        word = image.word(address)
+        rd, rn = (word >> 12) & 0xF, (word >> 16) & 0xF
+        if word == 0xE12FFF1E or word & 0xFFFF8000 == 0xE8BD8000:
+            following = image.word(address + 4)
+            if following & 0xFFFF0000 == 0xE92D0000:  # the next routine's push
+                return calls
+        if word & 0x0F000000 == 0x0B000000:  # bl
+            offset = word & 0xFFFFFF
+            offset -= (offset & 0x800000) << 1
+            target = (address + 8 + 4 * offset) & 0xFFFFFFFF
+            calls.append((target, [known.get(r) for r in range(3)]))
+            for register in (0, 1, 2, 3, 12, 14):
+                known.pop(register, None)
+        elif word & 0x0FF00000 == 0x03000000:  # movw
+            known[rd] = movw_value(word)
+        elif word & 0x0FF00000 == 0x03400000:  # movt
+            if rd in known:
+                known[rd] = (known[rd] & 0xFFFF) | (movw_value(word) << 16)
+        elif word & 0x0FEF0000 == 0x03A00000:  # mov immediate
+            known[rd] = imm12(word)
+        elif word & 0x0FE00000 in (0x02800000, 0x02400000) and rn in known:
+            step = imm12(word) if word & 0x0FE00000 == 0x02800000 else -imm12(word)
+            known[rd] = (known[rn] + step) & 0xFFFFFFFF
+        elif word & 0x0FFF0FF0 == 0x01A00000 and word & 0xF in known:  # mov rd, rm
+            known[rd] = known[word & 0xF]
+        elif (word >> 26) & 3 == 0 or (word >> 26) & 3 == 1:
+            known.pop(rd, None)  # any other data-processing result or load
+    sys.exit(f"routine {start:#x} has no last return within {ROUTINE_LIMIT:#x} bytes")
+
+
+def initializer(image: Image, main: dict) -> tuple[int, int]:
+    """The routine that fills a new main record and copies the defaults into it,
+    and the byte it fills with."""
+    size, offset = main["defaults"]["size"], main["defaults_offset"]
+    found = {}
+    for start in functions_building(image, main["defaults"]["address"]):
+        calls = [arguments for _, arguments in constant_calls(image, start)]
+        copies = {
+            r0 - offset
+            for r0, r1, r2 in calls
+            if r0 is not None and r1 == main["defaults"]["address"] and r2 == size
+        }
+        fills = {
+            r1
+            for r0, r1, r2 in calls
+            if r0 in copies and r2 == main["bytes"] and r1 is not None and r1 < 0x100
+        }
+        if len(fills) == 1:
+            found[start] = fills.pop()
+    if len(found) != 1:
+        sys.exit(f"{len(found)} routines fill a new record and copy the defaults")
+    return found.popitem()
+
+
+def runtime_stores(
+    image: Image, buffer: int, low: int, high: int, writer: int
+) -> dict[int, set[int]]:
+    """Routines other than the writer that store into record +low..+high-1 of
+    the writer's buffer, with the offsets they store."""
+    stores: dict[int, set[int]] = {}
+    entries = {entry(image, site) for site in movw_movt_sites(image, buffer)}
+    starts = {start for start in entries if start is not None and start != writer}
+    for start, run in runs(image, starts).items():
+        offsets = {
+            address - buffer for address in run.stores if low <= address - buffer < high
+        }
+        if offsets:
+            stores[start] = offsets
+    return stores
+
+
 def writer_fields(image: Image, main: dict, defaults: int) -> list[dict]:
     size = main["defaults"]["size"]
     movw_r2 = 0xE3002000 | ((size >> 12) << 16) | (size & 0xFFF)
@@ -374,12 +467,22 @@ def writer_fields(image: Image, main: dict, defaults: int) -> list[dict]:
                 ),
             })
         else:
+            fill_start, fill = initializer(image, main)
+            later = runtime_stores(image, buffer, offset, run_end, start)
+            stored = "; ".join(
+                f"{routine:#x} stores " + ", ".join(f"+{o:#x}" for o in sorted(offsets))
+                for routine, offsets in sorted(later.items())
+            )
             fields.append({
                 "offset": offset,
-                "bytes": [ERASED] * (run_end - offset),
+                "bytes": [fill] * (run_end - offset),
                 "basis": (
-                    f"Main record buffer begins erased; stock writer {start:#x} "
-                    f"leaves +{offset:#x}..+{run_end - 1:#x} after the defaults."
+                    f"Stock initializer {fill_start:#x} fills a new record with "
+                    f"{fill:#x} before it copies the defaults, and stock writer "
+                    f"{start:#x} leaves +{offset:#x}..+{run_end - 1:#x} after the "
+                    "defaults, so a first record carries the fill there. A used "
+                    "record keeps what the running camera stored"
+                    + (f" (stock {stored})." if stored else ".")
                 ),
             })
         offset = run_end

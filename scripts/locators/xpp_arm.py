@@ -173,6 +173,8 @@ class Cpu:
             rd = (word >> 12) & 0xF
             self.r[rd] = (self.r[rd] & 0xFFFF) | (movw_value(word) << 16)
             return pc + 4
+        if word & 0x0E000090 == 0x00000090 and (word >> 5) & 3:
+            return self.halfword_transfer(word, pc)
         if word & 0x0C000000 == 0x00000000 and word & 0x0E000090 != 0x00000090:
             return self.data_processing(word, pc)
         if word & 0x0C000000 == 0x04000000:
@@ -251,6 +253,36 @@ class Cpu:
         if load:
             if rd == 15:
                 return value & ~1
+            self.r[rd] = value
+        return pc + 4
+
+    def halfword_transfer(self, word: int, pc: int) -> int:
+        """LDRH/STRH/LDRSB/LDRSH with an immediate or register offset."""
+        load = bool(word & (1 << 20))
+        kind = (word >> 5) & 3
+        if not load and kind != 1:
+            raise Unsupported(f"doubleword transfer {word:#010x} at {pc:#x}")
+        pre = bool(word & (1 << 24))
+        up = bool(word & (1 << 23))
+        writeback = bool(word & (1 << 21))
+        rn = (word >> 16) & 0xF
+        rd = (word >> 12) & 0xF
+        if word & (1 << 22):
+            offset = ((word >> 4) & 0xF0) | (word & 0xF)
+        else:
+            offset = self.reg(word & 0xF, pc)
+        base = self.reg(rn, pc)
+        moved = (base + offset if up else base - offset) & MASK
+        address = moved if pre else base
+        size = 1 if kind == 2 else 2
+        if not load:
+            self.store(address, self.reg(rd, pc), size)
+        if (writeback or not pre) and rn != 15:
+            self.r[rn] = moved
+        if load:
+            value = self.load(address, size)
+            if kind != 1 and value >> (8 * size - 1):
+                value = (value - (1 << (8 * size))) & MASK
             self.r[rd] = value
         return pc + 4
 

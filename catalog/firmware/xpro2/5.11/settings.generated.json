@@ -149,7 +149,7 @@
               255,
               255
             ],
-            "basis": "Main record buffer begins erased; stock writer 0xb99f10 leaves +0xf58..+0xf77 after the defaults."
+            "basis": "Stock initializer 0xb9a80c fills a new record with 0xff before it copies the defaults, and stock writer 0xb99f10 leaves +0xf58..+0xf77 after the defaults, so a first record carries the fill there. A used record keeps what the running camera stored (stock 0xb9c34c stores +0xf58, +0xf59)."
           },
           {
             "offset": 3960,

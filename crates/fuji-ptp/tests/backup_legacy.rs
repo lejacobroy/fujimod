@@ -46,7 +46,7 @@ fn only_published_body_sizes_and_slots_are_accepted() {
 /// C1 and C5 of an X-Pro2 5.11 backup made with X Acquire, rebuilt in a blank
 /// file (no body identity). The owner compared both with the camera's menus.
 #[test]
-fn x_pro2_slots_decode_with_names_and_stay_inspection_only() {
+fn x_pro2_slots_decode_and_plan_edits() {
     let a = 3877;
     let c5 = a + 4 * 256;
     let mut f = file("X-Pro2", 5628);
@@ -144,24 +144,43 @@ fn x_pro2_slots_decode_with_names_and_stay_inspection_only() {
             .slot(1)
             .is_err()
     );
-    // No candidate file: the payload's leading word may be an integrity check.
-    let edit = SlotEdit {
-        slot: 1,
-        setting: Setting::Color,
-        value: Value::Integer(0),
+    // A real X-Pro2 5.11 accepted both edits below, with nothing recomputed:
+    // C7's film simulation byte, and four characters of C1's name.
+    let film = SlotEdit {
+        slot: 7,
+        setting: Setting::FilmSimulation,
+        value: Value::Choice("Velvia".into()),
     };
-    assert!(reader.plan_edits(&[edit]).is_err());
-    assert!(
-        reader
-            .plan_with_names(
-                &[],
-                &[NameEdit {
-                    slot: 1,
-                    name: "X".into()
-                }]
-            )
-            .is_err()
-    );
+    let plan = reader.plan_edits(std::slice::from_ref(&film)).unwrap();
+    assert!(plan.checksum_change().is_none());
+    let out = plan.apply(&f).unwrap();
+    let changed: Vec<usize> = (0..out.bytes().len())
+        .filter(|&i| out.bytes()[i] != f.bytes()[i])
+        .collect();
+    assert_eq!(changed, [a + 6 * 256]);
+    assert_eq!(out.bytes()[a + 6 * 256], 3);
+    let name = |name: &str| NameEdit {
+        slot: 1,
+        name: name.into(),
+    };
+    let plan = reader.plan_with_names(&[], &[name("KODA TEST")]).unwrap();
+    let out = plan.apply(&f).unwrap();
+    let changed: Vec<usize> = (0..out.bytes().len())
+        .filter(|&i| out.bytes()[i] != f.bytes()[i])
+        .collect();
+    assert_eq!(changed, (a + 64..a + 68).collect::<Vec<_>>());
+    let renamed = Inspector::new(&out).unwrap();
+    assert_eq!(renamed.slot(1).unwrap().name.as_deref(), Some("KODA TEST"));
+    // A shorter name clears the old one's tail.
+    let out = reader
+        .plan_with_names(&[], &[name("K")])
+        .unwrap()
+        .apply(&f)
+        .unwrap();
+    assert_eq!(&out.bytes()[a + 59..a + 69], b"K\0\0\0\0\0\0\0\0\0");
+    for bad in ["koda", "KODA-TEST", "ABCDEFGHIJKLM"] {
+        assert!(reader.plan_with_names(&[], &[name(bad)]).is_err(), "{bad}");
+    }
 }
 #[test]
 fn layouts_are_distinct_and_color_lookup_is_not_linear() {

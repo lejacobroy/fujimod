@@ -1,5 +1,5 @@
-//! X100F and X-T3 sample-layout inspection and reviewed offline editing, and
-//! X-Pro2 inspection only. Firmware was not recorded by the public layout source;
+//! X100F and X-T3 sample-layout inspection and reviewed offline editing, and the
+//! same for X-Pro2 5.11. Firmware was not recorded by the public layout source;
 //! the X-Pro2 layout comes from one owner's file on firmware 5.11. Numeric protocol facts are independently encoded
 //! from grawji 7cd98fe46b48ee0112b784b12019fbfd78a77838; see LEGACY_BACKUP.md.
 mod edit;
@@ -14,7 +14,7 @@ pub const SOURCE: &str = "https://github.com/p5k369/grawji/blob/7cd98fe46b48ee01
 pub enum Layout {
     X100F,
     XT3,
-    /// X100F field offsets, 32 bytes earlier, with slot names. Inspection only.
+    /// X100F field offsets, 32 bytes earlier, with slot names.
     XPro2,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -166,7 +166,11 @@ fn sharpness() -> Recipe {
 #[test]
 fn reviewed_legacy_edit_requires_matching_approval_and_new_sessions() {
     block_on(async {
-        for (model, len, at) in [("X100F", 5660, 3909 + 9), ("X-T3", 33404, 31658 + 11)] {
+        for (model, len, at) in [
+            ("X100F", 5660, 3909 + 9),
+            ("X-T3", 33404, 31658 + 11),
+            ("X-Pro2", 5628, 3877 + 9),
+        ] {
             let caps = capability(model);
             let current = acquire(&caps, synthetic(model, len)).await;
             let edit = legacy::Inspector::new(current.file())

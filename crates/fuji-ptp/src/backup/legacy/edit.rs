@@ -84,13 +84,6 @@ impl Inspector<'_> {
         edits: &[SlotEdit],
         names: &[NameEdit],
     ) -> Result<EditPlan, String> {
-        // The X-Pro2 payload starts with a word that may be an integrity check
-        // no rule here reproduces, so no candidate file is produced for it.
-        if self.layout == Layout::XPro2 {
-            return Err(
-                "X-Pro2 backups are inspection only: their integrity rule is unknown".into(),
-            );
-        }
         if self.checksum().is_some_and(|c| !c.matches) {
             return Err("X-T3 source checksum does not match published layout".into());
         }
@@ -157,21 +150,40 @@ impl Inspector<'_> {
         let mut named = BTreeSet::new();
         for edit in names {
             let anchor = self.anchor(edit.slot)?;
-            if self.layout != Layout::XT3 {
-                return Err("X100F has no documented slot name field".into());
-            }
+            // (first name byte, bytes cleared before writing)
+            let (start, span) = match self.layout {
+                Layout::X100F => return Err("X100F has no documented slot name field".into()),
+                Layout::XT3 => {
+                    if edit.name.len() > 15
+                        || !edit.name.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                    {
+                        return Err("X-T3 name must be at most 15 printable ASCII bytes".into());
+                    }
+                    (anchor + 67, 16)
+                }
+                // A real X-Pro2 5.11 accepted a name written this way. Its
+                // maximum length is not recorded, so names stay within the
+                // longest one seen on that body, in the characters it used.
+                Layout::XPro2 => {
+                    if edit.name.len() > 12
+                        || !edit
+                            .name
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+                    {
+                        return Err("X-Pro2 name must be at most 12 of A-Z, 0-9 and space".into());
+                    }
+                    (anchor + 59, 128)
+                }
+            };
             if !named.insert(edit.slot) {
                 return Err("duplicate slot name edit".into());
-            }
-            if edit.name.len() > 15 || !edit.name.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-                return Err("X-T3 name must be at most 15 printable ASCII bytes".into());
             }
             let old = self.slot(edit.slot)?.name.unwrap();
             if old == edit.name {
                 continue;
             }
-            let start = anchor + 67;
-            let clear = (old.len().max(edit.name.len()) + 1).min(16);
+            let clear = (old.len().max(edit.name.len()) + 1).min(span);
             bytes[start..start + clear].fill(0);
             bytes[start..start + edit.name.len()].copy_from_slice(edit.name.as_bytes());
         }

@@ -39,21 +39,41 @@ own shape; only the X-Pro2 record is regenerated.
 ## DRAM size
 
 `catalog/bodies/xpro2/body.json` now declares `dram_bytes` = 1 GiB. Its basis
-uses the same kind of firmware evidence as the X-T2's, and does not come from
-a measurement:
+uses the same kind of firmware evidence as the X-T2's, and a camera read
+(below) confirms it:
 
 - `0xba9620` gives `0x1263000`..`0x3fffffff` attribute 3. That is the X-T2 4.41
   instruction sequence at `0xcf8200` and the X-T20 2.11 sequence at `0xceb5b8`.
   Attribute 3 is also what `0xba95c0` and `0xba95f0` give section 5's
   read-write data and bss (`0xe1e000`..`0x1263000`).
-- The translation table the stock code builds at `0x108000` (emulator, REC)
+- The translation table the stock code builds at `0x108000` (emulator, REC;
+  read on a camera too, see below)
   maps `0x0`..`0x3fffffff` as cacheable normal memory and `0x40000000`..`0x7fffffff`
   as non-cacheable identity supersections. X-H1 2.15 has the same layout, and
   its body record cites a hardware probe that shows the second window aliasing
   the same 1 GiB.
 - At REC the firmware has written buffers up to `0x3f590000`.
 
-Installed RAM was not read from a camera. The firmware's `dram_address_space`
+### On the camera
+
+On 2026-12-21 a real X-Pro2 5.11 was read in service mode. The only write was
+the RAM read gate, configuration RAM byte `0xF7` = 1.
+
+- **The camera's own table at `0x108000`** (16 KiB, 4096 first-level entries):
+  - 16 page-table entries cover the first 80 MiB, interleaved with identity
+    sections (`0x100000`..`0x4ffffff`).
+  - Identity supersections follow: `0x05000000`..`0x3fffffff` cacheable
+    (descriptor `0x05054c16`), `0x40000000`..`0x7fffffff` non-cacheable
+    (`0x40059c12`), `0x80000000`..`0xbfffffff` cacheable,
+    `0xc0000000`..`0xefffffff` non-cacheable, and `0xf0000000`..`0xffffffff`
+    device memory.
+  - This is the layout the emulator builds at REC.
+- **The `0x40000000` window**: 64 bytes read at `0x40b94684` have SHA-256
+  `a7cabb08…`. That equals the stock code at `0xb94684` in the 5.11 image.
+
+The first 1 GiB therefore repeats at `0x40000000` on this body, which bounds the
+decoded RAM at 1 GiB. The firmware's buffers up to `0x3f590000` put it at 1 GiB.
+The RAM chips themselves were not identified. The firmware's `dram_address_space`
 (1 GiB) still sizes emulated DRAM, so emulation is unchanged.
 
 ## Heaps: why `main_heap` and `graphics_heap` stay unavailable

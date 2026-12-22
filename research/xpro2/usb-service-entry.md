@@ -317,6 +317,23 @@ camera write was the RAM read gate, configuration RAM byte `0xF7` = 1.
 The window is the transfer buffer only. Reading other RAM at this rate would
 need a source override, which was not tried.
 
+On 2026-12-22 the same body dumped its state through
+`fujimod_workflows::state::dump` with this branch's
+`catalog/firmware/xpro2/5.11/state.generated.json` and the same bulk record.
+The only camera write was again configuration RAM byte `0xF7` = 1.
+
+- The bulk path qualified, and all six regions were read: the configuration
+  mirror (`0x2668000`, 4,325,376 bytes) and `bss-0`, `bss-3`, `bss-4`,
+  `bss-5` and `bss-6`, 13,871,296 bytes in all.
+- No region lies inside the transfer buffer window, so every region went
+  through slow debug reads: 147 s, 0.090 MiB/s. `bss-5` was read to its end
+  at `0xfe6000` without a hang.
+- Against the 2026-12-20 capture of the same ranges (another session, other
+  settings activity), 97.8 % (`bss-5`) to 100 % (`bss-3`, `bss-4`, `bss-6`) of
+  the bytes are equal; the configuration mirror matches at 99.5 %.
+
+The dumps hold the camera's identity and stay with its owner.
+
 ## Not yet done
 
 - A boot that enumerates as `04cb:ff80` because the firmware itself chose

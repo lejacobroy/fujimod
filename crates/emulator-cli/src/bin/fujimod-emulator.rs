@@ -1604,6 +1604,10 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
                 usb_enumerate_at = None;
             }
         }
+        // The cable first, then the enumeration; each wakes the run on time.
+        let next_usb = usb_at
+            .or(usb_enumerate_at)
+            .map(|at_ms| deadline(Duration::from_millis(at_ms)));
         let mut next_adc = None;
         while let Some(&(delay, channel, sample)) = adc_events.front() {
             let at = deadline(delay);
@@ -1655,6 +1659,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             .chain(next_picture)
             .chain(next_adc)
             .chain(next_awaited)
+            .chain(next_usb)
             .min())
     })?;
     awaited.finish()?;

@@ -2,6 +2,8 @@
 //! generation.
 #[path = "firmware_fetch/mod.rs"]
 mod firmware_fetch;
+#[path = "ptp_checks/mod.rs"]
+mod ptp_checks;
 
 use boot::host::Memory;
 use fujimod_camera::{self as camera, CameraDescription, Library, StateDir};
@@ -49,7 +51,8 @@ ptp_session ({}, an application-profile board: right after usb_enumerate, a read
 prints the device information, storages, objects, the first file's thumbnail and contents, and\n\
 every listed property's value), ptp_tether ({}, the same, with the camera in USB tether shooting:\n\
 fujimod's USB tether takes priority, inspects the controls, shoots once and downloads the frame,\n\
-into --output when given),\n\
+into --output when given), ptp_checks ({}, after those: the read-only checks a real X-Pro2 went\n\
+through, for the camera's PC connection mode, one `FUJIMOD ptp check` line each),\n\
 adc ({channel, sample}),\n\
 picture (a picture spec, as\n\
 the description's picture), picture_ev (stops) or picture_focus (N, N% or none).\n\
@@ -439,6 +442,7 @@ struct Actions {
     ff80_reads: Vec<(u32, u32, Option<String>)>,
     ptp_session: bool,
     ptp_tether: bool,
+    ptp_checks: bool,
 }
 
 impl Actions {
@@ -542,6 +546,11 @@ impl Actions {
                         return Err("ptp_tether is given once".into());
                     }
                 }
+                ActionInput::PtpChecks(_) => {
+                    if std::mem::replace(&mut built.ptp_checks, true) {
+                        return Err("ptp_checks is given once".into());
+                    }
+                }
                 ActionInput::UsbEnumerate(_) => {
                     if built.usb_enumerate_at_ms.replace(at).is_some() {
                         return Err("the USB port is enumerated once".into());
@@ -600,14 +609,16 @@ impl Actions {
         {
             return Err("ff80 actions follow a usb_enumerate action".into());
         }
-        let ptp = self.ptp_session || self.ptp_tether;
+        let ptp = self.ptp_session || self.ptp_tether || self.ptp_checks;
         if ptp && !application {
             return Err(format!(
-                "ptp_session and ptp_tether need an application-profile run, not {generation}"
+                "ptp_session, ptp_tether and ptp_checks need an application-profile run, not {generation}"
             ));
         }
         if ptp && self.usb_enumerate_at_ms.is_none() {
-            return Err("ptp_session and ptp_tether follow a usb_enumerate action".into());
+            return Err(
+                "ptp_session, ptp_tether and ptp_checks follow a usb_enumerate action".into(),
+            );
         }
         if !power && !self.power.is_empty() {
             return Err(format!(
@@ -1373,7 +1384,7 @@ fn enumerate_application_usb(
             for (n, configuration) in found.configurations.iter().enumerate() {
                 eprintln!("FUJIMOD usb: configuration[{n}]={}", hex(configuration));
             }
-            if !ptp.session && !ptp.tether {
+            if !ptp.session && !ptp.tether && !ptp.checks {
                 return Ok(());
             }
             let configuration = found
@@ -1598,6 +1609,8 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
                     ptp_client::Requests {
                         session: options.actions.ptp_session,
                         tether: options.actions.ptp_tether,
+                        checks: options.actions.ptp_checks,
+                        ticks_per_second: board.ticks_per_second,
                         output: output.as_deref(),
                     },
                 )?;
@@ -2373,6 +2386,30 @@ mod tests {
             .refuse("application-profile", false, true, true, true)
             .unwrap_err();
         assert!(error.contains("usb_enumerate"), "{error}");
+        let checks = list(serde_json::json!([
+            {"at_ms": 5000, "usb": {"connected": true}},
+            {"at_ms": 13500, "usb_enumerate": {}},
+            {"at_ms": 13500, "ptp_checks": {}}
+        ]))
+        .unwrap();
+        assert!(checks.ptp_checks && !checks.ptp_tether && !checks.ptp_session);
+        assert!(
+            checks
+                .refuse("application-profile", false, true, true, true)
+                .is_ok()
+        );
+        let error = checks.refuse("XP5", true, false, true, false).unwrap_err();
+        assert!(error.contains("ptp_checks"), "{error}");
+        let alone = list(serde_json::json!([{"at_ms": 0, "ptp_checks": {}}])).unwrap();
+        let error = alone
+            .refuse("application-profile", false, true, true, true)
+            .unwrap_err();
+        assert!(error.contains("usb_enumerate"), "{error}");
+        let twice = list(serde_json::json!([
+            {"at_ms": 0, "ptp_checks": {}},
+            {"at_ms": 0, "ptp_checks": {}}
+        ]));
+        assert!(twice.is_err());
         let twice = list(serde_json::json!([
             {"at_ms": 0, "ptp_session": {}},
             {"at_ms": 0, "ptp_session": {}}
@@ -2779,6 +2816,11 @@ mod ptp_client {
     pub(super) struct Requests<'a> {
         pub session: bool,
         pub tether: bool,
+        /// The read-only checks a real X-Pro2 was put through, for the
+        /// camera's current PC connection mode.
+        pub checks: bool,
+        /// Guest ticks per second, to report the checks' waits in guest time.
+        pub ticks_per_second: u64,
         /// Where a tethered frame is written, when given.
         pub output: Option<&'a std::path::Path>,
     }
@@ -2922,6 +2964,19 @@ mod ptp_client {
         if requests.tether {
             futures_lite::future::block_on(tether(&host, &endpoints, requests.output))
                 .map_err(|e| format!("tether: {e}"))?;
+        }
+        if requests.checks {
+            let transport = UsbTransport::new(Pipe {
+                host: &host,
+                endpoints: &endpoints,
+            });
+            let clock = crate::ptp_checks::Clock {
+                idle: &mut || host.borrow_mut().idle(),
+                now: &|| host.borrow().guest_now(),
+                ticks_per_second: requests.ticks_per_second,
+            };
+            futures_lite::future::block_on(crate::ptp_checks::run(transport, clock))
+                .map_err(|e| format!("checks: {e}"))?;
         }
         Ok(())
     }
@@ -3179,9 +3234,10 @@ mod ptp_client {
         tether
             .save(pending[0], |info, data| {
                 saved = format!(
-                    "frame {:?} format {:#06x} {}x{} {} bytes sha256={}",
+                    "frame {:?} format {:#06x} association {} {}x{} {} bytes sha256={}",
                     info.filename,
                     info.format,
+                    info.association_type,
                     info.width,
                     info.height,
                     data.len(),

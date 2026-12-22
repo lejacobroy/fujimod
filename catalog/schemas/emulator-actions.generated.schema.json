@@ -219,6 +219,18 @@
             "ptp_tether"
           ],
           "type": "object"
+        },
+        {
+          "description": "After the enumeration of an application-profile board (and after\n`ptp_session` and `ptp_tether`, when given), run the read-only PTP\nchecks a real X-Pro2 went through, for the camera's PC connection\nmode: in USB tether shooting the focus area descriptor, the battery\nand histogram values, autofocus, live view frames and InitiateCapture\nduring live view; in USB RAW CONV./BACKUP RESTORE the settings\nbackup download; otherwise the card walked folder by folder.",
+          "properties": {
+            "ptp_checks": {
+              "$ref": "#/$defs/PtpChecks"
+            }
+          },
+          "required": [
+            "ptp_checks"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -431,6 +443,11 @@
       "required": [
         "control"
       ],
+      "type": "object"
+    },
+    "PtpChecks": {
+      "additionalProperties": false,
+      "description": "The read-only PTP checks right after the USB enumeration; it takes no options.",
       "type": "object"
     },
     "PtpSession": {

@@ -185,6 +185,11 @@ impl<'a> UsbHost<'a> {
         self.guest.settle()
     }
 
+    /// The guest's virtual tick, read without changing anything.
+    pub fn guest_now(&self) -> u64 {
+        self.guest.session().board.now()
+    }
+
     /// Send a zero-length packet, which ends an OUT transfer that filled its
     /// last packet.
     pub fn bulk_out_zero_length(&mut self, endpoint: u8) -> Result<(), String> {

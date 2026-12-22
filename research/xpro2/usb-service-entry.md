@@ -161,6 +161,63 @@ outside and during live view. During live view and in manual focus,
 `autofocus` now refuses on the X-Pro2 without pressing anything. Whether a
 tethered shot works during live view was not tried.
 
+## The emulator against the real camera
+
+A `ptp_checks` action (after `usb_enumerate`, and after `ptp_tether` when
+both are given) runs the checks of the two tables above against the emulated
+X-Pro2 5.11 in its current PC connection mode and prints one
+`FUJIMOD ptp check` line per result. The modes are selected through the
+emulated menus, as in [PC connection modes and USB
+tether](#pc-connection-modes-and-usb-tether). The agreements are regression
+tests in `crates/emulator-cli/tests/xpro2_ptp.rs`; they need the X-Pro2 5.11
+update in `FUJIMOD_FIRMWARE_LIBRARY` and return early without it.
+
+| Check | Real X-Pro2 5.11 | Emulated X-Pro2 5.11 |
+|---|---|---|
+| Tether controls | 38 described, 31 writable | Same. |
+| Tethered frames | RAF association type 1, JPEG association type 7 | JPEG (FINE) association type 7. RAW not tried. |
+| `d395` descriptor | `95 d3 01 ff ff` | Same. |
+| `5001` and `d22f` values in tether mode | `0x200a` | Same. |
+| `d16e` in USB CARD READER | `0x200a` | Same. |
+| Card folders | Root: one folder per slot (`SLOT 2`), then `DCIM`, then the DCF folders | `SLOT 1/`, `DCIM/`, `100_FUJI/`, the file. An empty card lists nothing at the root. |
+| Settings backup (RAW CONV.) | Object 0, 5,628 bytes, model `X-Pro2` | Same. |
+| Focus position `d171` in AF-S | 0 | 0 |
+| Half press in AF-S | AF status 2 on a subject, 3 on a blank wall; focus position 354 while held | AF status 3 on the flat stand-in picture and on `bars` in focus at 50% of the travel. The focus position stays 0. |
+| After a failed focus | `InitiateOpenCapture` and the priority write answer `0x2019`; accepted at the fourth try, 480 ms later | `InitiateOpenCapture` answers `0x2019` about 30 times over about 150 guest ms, then accepts; returning priority while busy is refused. |
+| Live view | Three 640×480 JPEG frames of about 18 KB | `InitiateOpenCapture` is accepted, but no object appears in the Live storage within 2 guest seconds, and `TerminateOpenCapture` is never answered. |
+| InitiateCapture during live view | `0x2002` after `0x0200`, `0x9100`, `0x9000` and the unlocks 4, 1, 2 | `0x2002` after `0x0200`, 4 and 1. `0x9100` was accepted in M (the screen then shows movie standby, FHD 59.94) and left unanswered in AF-S; `0x9000` is never answered. |
+
+### Where the emulator departs
+
+- **Live view to the host.** During the attempt the firmware makes no access
+  to the resizer (`0xfffc3000`) or the JPEG encoder: a checkpoint taken after
+  it shows the encoder's run counter at 0. The run reports no unmodeled
+  access. So the firmware waits for an event that no modeled device raises,
+  before it scales or encodes a preview. The LCD's own live view keeps
+  running. Which event it waits for is not located.
+- **Gestures during live view.** The camera refused every gesture; the
+  emulator accepts `0x9100` and switches to movie standby, and leaves `0x9000`
+  unanswered. The X-Processor Pro movie pipeline is not modeled (the movie
+  button records nothing either), and with no preview running the emulated
+  camera is not in the camera's live view state, so these two answers cannot
+  be compared until live view works.
+- **Autofocus.** The emulated half press reports a failed focus without
+  moving the lens, on any picture tried. That matches the camera only on a
+  blank wall. The emulated lens reads F1.0, because the lens registration
+  input is not placed (an emulator gap shared with the X-T20); whether that is
+  why the focus does not move was not investigated.
+- **Busy time.** The busy answers after a failed focus last about a third as
+  long as on the camera. The emulated time comes from the run's clock, whose
+  relation to the camera's timers is not calibrated.
+
+Selecting a PC connection mode through the menus and plugging the cable takes
+about 40 guest seconds (about 100 s of wall time on a desktop); a
+`--save-snapshot` at that point and `--load-snapshot` runs speed up repeated
+checks. An emulator fix made while writing these checks: a run's `usb` and
+`usb_enumerate` actions now wake the run at their time. Before, without other
+timed actions, both waited for the next status report and the enumeration
+found the cable still disconnected.
+
 ## Service chord
 
 The published chord is focus stick up (`8DIR_U`) plus shutter fully pressed

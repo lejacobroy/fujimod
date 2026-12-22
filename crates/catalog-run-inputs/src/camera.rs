@@ -406,6 +406,14 @@ pub enum ActionInput {
     /// once, download the frame, and return priority. The camera's PC
     /// connection mode must be USB tether shooting.
     PtpTether(PtpTether),
+    /// After the enumeration of an application-profile board (and after
+    /// `ptp_session` and `ptp_tether`, when given), run the read-only PTP
+    /// checks a real X-Pro2 went through, for the camera's PC connection
+    /// mode: in USB tether shooting the focus area descriptor, the battery
+    /// and histogram values, autofocus, live view frames and InitiateCapture
+    /// during live view; in USB RAW CONV./BACKUP RESTORE the settings
+    /// backup download; otherwise the card walked folder by folder.
+    PtpChecks(PtpChecks),
 }
 
 /// A key press and its hold.
@@ -519,6 +527,12 @@ pub struct PtpSession {}
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PtpTether {}
+
+/// The read-only PTP checks right after the USB enumeration; it takes no options.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PtpChecks {}
 
 /// A memory range read over ff80.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

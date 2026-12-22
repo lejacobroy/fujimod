@@ -67,8 +67,19 @@ loader's reset path sorts the cores by MPIDR. The CLI takes such a plan as
   },
   "board": {
     "kind": "xpp",
-    "registers": [[["Pc", 0], ["Pstate", 467]], [["Pc", 0], ["Pstate", 467]]],
-    "assets": { "xt20-211-statistics-window": "configurations/emulator/assets/xt20-211-statistics-window.bin" }
+    "registers": [
+      [
+        ["Pc", 0],
+        ["Pstate", 467]
+      ],
+      [
+        ["Pc", 0],
+        ["Pstate", 467]
+      ]
+    ],
+    "assets": {
+      "xt20-211-statistics-window": "configurations/emulator/assets/xt20-211-statistics-window.bin"
+    }
   }
 }
 ```
@@ -95,10 +106,10 @@ instead of 3).
 
 ## Results (2026-12-21)
 
-| Body, card                     | First frame (guest) | Without input | After DISP/BACK ×2 (5 s, 9 s)  |
-| ------------------------------ | ------------------- | ------------- | ------------------------------ |
-| X-T20 2.11, `FWUP0013.DAT`     | 2.37 s              | START MENU    | REC, live view, P mode         |
-| X-Pro2 5.11, `FWUP0008.DAT`    | 2.21 s              | START MENU    | REC, live view, cards 1 and 2  |
+| Body, card                  | First frame (guest) | Without input | After DISP/BACK ×2 (5 s, 9 s) |
+| --------------------------- | ------------------- | ------------- | ----------------------------- |
+| X-T20 2.11, `FWUP0013.DAT`  | 2.37 s              | START MENU    | REC, live view, P mode        |
+| X-Pro2 5.11, `FWUP0008.DAT` | 2.21 s              | START MENU    | REC, live view, cards 1 and 2 |
 
 The NOR holds no camera settings, so the stock first start asks for the
 language, then shows "date and time cleared". DISP/BACK ("later") skips both.
@@ -121,7 +132,8 @@ the handoff at `0x1ac28` (its first words are the GPIO input levels) and leaves
 `+0x148` zero. The 5.11 settings-header reader takes the handoff copy on its
 first read, so a trial that placed the profile in the NOR journal and the
 sub-CPU registers still showed START MENU. That trial was not kept. Where a
-real camera's loader gets the header is not established.
+real camera's loader gets the header is answered in
+[The X-Pro2's own boot ROM](#the-x-pro2s-own-boot-rom-2026-12-22) below.
 
 ## On a real camera (2026-12-22)
 
@@ -131,13 +143,13 @@ smaller and formatted in the camera; it was in slot 1. Before each try, the
 power switch was OFF, the battery was removed and reinserted, and the USB
 cable was unplugged. The buttons were held while the switch was turned on.
 
-| Card in slot 1           | Held at power-on                      | Result                                                                                     |
-| ------------------------ | ------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `ffsys.bin`+`ffboot.bin` | rear dial press + Fn (top)            | Black for about 15 s, card lamp off, then the shooting screen with a white parallelogram   |
-| none                     | rear dial press + Fn (top)            | Normal start                                                                               |
-| `ffsys.bin` only         | rear dial press + Fn (top)            | Stays black; the battery was removed                                                       |
-| `ffsys.bin`+`ffboot.bin` | rear dial press + DRIVE/Delete, VIEW MODE, AE-L, AF-L, Q, PLAY, front dial press | Normal start                                                     |
-| `ffsys.bin`+`ffboot.bin` | DISP/BACK                             | FIRMWARE UPGRADE screen (`boot.firmware_update`); the battery was removed                 |
+| Card in slot 1           | Held at power-on                                                                 | Result                                                                                   |
+| ------------------------ | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `ffsys.bin`+`ffboot.bin` | rear dial press + Fn (top)                                                       | Black for about 15 s, card lamp off, then the shooting screen with a white parallelogram |
+| none                     | rear dial press + Fn (top)                                                       | Normal start                                                                             |
+| `ffsys.bin` only         | rear dial press + Fn (top)                                                       | Stays black; the battery was removed                                                     |
+| `ffsys.bin`+`ffboot.bin` | rear dial press + DRIVE/Delete, VIEW MODE, AE-L, AF-L, Q, PLAY, front dial press | Normal start                                                                             |
+| `ffsys.bin`+`ffboot.bin` | DISP/BACK                                                                        | FIRMWARE UPGRADE screen (`boot.firmware_update`); the battery was removed                |
 
 The ROM takes the card path only with rear dial press + Fn. With `ffsys.bin`
 alone it never returns to the installed firmware. With both files it waits
@@ -169,20 +181,115 @@ header. After the card starts, the owner's settings, date and time were
 unchanged on the next normal start. The white parallelogram is not explained
 yet.
 
+## The X-Pro2's own boot ROM (2026-12-22)
+
+The 32 KiB boot ROM read from the camera (SHA-256 `632445…`) now runs in the
+emulator. It reaches the card above on a reduced native XPP graph in
+[`test_xpro2_rom_sd.py`](../../bindings/python/tests/test_xpro2_rom_sd.py).
+The graph has both Cortex-A7 cores, the GIC, the boot node (reset gates, power
+control, DRAM controller, low-memory remap), GPIO, and SD channel 0 with the
+card. Where a test needs them, it adds the serial-flash controller with the
+installed NOR and serial port 2 with the sub-CPU registers. The graph has no
+display, so there are no screenshots.
+
+The addresses come from `catalog/soc/xpp/blocks`:
+
+- reset gates `0xfff0a000`, with the boot selector at +0;
+- power control `0xfff10000`;
+- DRAM controller `0xfff0e000`;
+- GPIO `0xfff0c000`;
+- SD channel 0 `0xfff92000` (SDHCI bank +0x200, update port +0x10);
+- memory ports `0xff142000`, `0xff143000`, `0xff147000`, `0xff148000`;
+- serial-flash controller `0xfff14000`, its DMA `0xfff18000` and the aperture
+  `0xf0000000`;
+- serial port 2 `0xfff2a000`.
+
+The low-memory remap word `0xff000000`, the bus ports
+`0xff242000`..`0xff248000` and the on-chip RAM page `0xfff0d000` are not in the
+XPP catalog. They come from the GFX 50R wiring in
+[`test_xpp_rom_sd.py`](../../bindings/python/tests/test_xpp_rom_sd.py). The
+X-Pro2 ROM writes the remap word and keeps its stacks in that page. The 512 MiB
+of DRAM is a choice of the test.
+
+### The boot selector
+
+The ROM reads reset-gates +0 once, about 70 ticks after reset, and branches on
+bits 3 and 4:
+
+| Selector         | Card in slot 1                            | ROM                                                                                                                                       |
+| ---------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 0 or 4           | `ffsys.bin`+`ffboot.bin`                  | Reads the card, jumps to 0 after 16.3 M instructions on core 0; the bytes at 0 are `ffboot.bin` (`0dd75e04…`)                             |
+| 0                | `ffsys.bin` only, `ffboot.bin` only, none | Releases the power hold (`0xfff10004` bit 0)                                                                                              |
+| 0                | slot empty                                | Waits with no timeout for SDHCI present-state bit 16 (card inserted); still waiting after 150 M instructions                              |
+| 0x18, 0x10, 0x08 | any                                       | Programs the flash controller, reads the first 16 bytes of the NOR, remaps and jumps to `0xf0000010` after 227 instructions; no SD access |
+| 0x1c             | any                                       | A third path (an access at `0xf8108054`), not followed                                                                                    |
+
+The ROM reads no GPIO input word: the banks are at +0x40·n, with the inputs at
++0x14. Its only access to the GPIO block is one write to +0x28c. So the
+emulator cannot show that pins 0-13 and 0-14 are what the ROM samples. The
+test board declares the selector as 0 while both chord contacts are held and
+0x18 otherwise. Two buttons for the two bits that must both be low fits the
+chord found on the camera, but which button drives which bit is unknown.
+
+The empty slot does not match the camera. Given selector 0 and no card, the ROM
+never returns, yet the camera with the chord held and no card started normally.
+So on the camera the selector does not read 0 when slot 1 is empty: card
+presence takes part outside the ROM, in the wiring or through the sub-CPU. The
+declared selector law is incomplete there.
+
+### What the ROM leaves for the card loader
+
+At the jump to 0:
+
+- DRAM holds `ffboot.bin` at 0 and nothing else.
+- Low memory is remapped to DRAM (remap word 1).
+- SCTLR has the MMU, caches and branch prediction off.
+- Core 0 is in SVC mode with IRQ and FIQ masked, r1 = `0xff000000` and sp in
+  the on-chip RAM page.
+- The on-chip RAM page holds 896 non-zero bytes, the ROM's stacks and data.
+  Nothing in the first 1.1 MiB of the card loader's code forms an address in
+  that page.
+- Core 1 has enabled its GIC CPU interface and waits in the ROM (WFI). On a
+  software-generated interrupt it acknowledges it and jumps to 0.
+- The ROM has programmed the DRAM controller (385 writes, after reading
+  `ffsys.bin`, the card's DDR header), power control, the SD controller and
+  reset-gate words +0x08, +0x70 and +0xd0.
+
+Core 0 of the card loader zero-fills the handoff at `0x1ac28`, including
++0x148 (`loader_offset`). It then copies the 16 GPIO input words and wakes
+core 1. Core 1 reads sub-CPU registers 0x50..0x5f (`profile_header`) over serial
+port 2 and stores them at +0x148..+0x157. With a synthetic pattern in those
+registers, the pattern is in the handoff after the ROM start. When both cores
+start at 0, as in the application plan above, core 1 stores the bytes within
+about 22 k instructions, and core 0's fill, about 77 k instructions in, wipes
+them.
+
+This explains the difference from the camera, as far as the loader goes. The
+ROM passes no settings itself. It holds core 1 until the handoff has been
+cleared, so the sub-CPU's header survives. The ROM-less start loses the header
+even when the sub-CPU holds one (the trial above), and the firmware then takes
+the first-start screens. The full board was not run from the ROM.
+
+```sh
+FUJIMOD_XPRO2_ROM=ROM.bin FUJIMOD_FIRMWARE_LIBRARY=LIBRARY \
+  uv run --locked pytest bindings/python/tests/test_xpro2_rom_sd.py
+```
+
+The 8 tests passed in 17 s. Without either variable they skip.
+
 ## What remains
 
 - **`boot.sd` chord.** Found on hardware (above): rear dial press + Fn, USB
   unplugged, slot 1. It still needs declaring in `controls.json` together with a
   regenerated recovery recipe.
-- **Boot ROM.** The emulator start skips the ROM, as the X-T20's does. It shows
-  the card image runs to REC; the camera result above shows the X-Pro2 ROM
-  loading it.
-  `bindings/python/tests/test_xpp_rom_sd.py` runs a GFX 50R (Agate) ROM read
-  through a card load. Using such a borrowed ROM for the X-Pro2 would be a
-  reference model only. The repository's rule is not to mistake a reference
-  ROM for X-Pro2 qualification (NEXT-STEPS), and the per-body ROM fields stay
-  unqualified.
-- **REC with settings** needs the loader handoff's header source (above).
+- **Boot ROM.** The camera's ROM runs through the card load on a reduced graph
+  (above). The application start still skips it. The full X-Pro2 board has no
+  ROM mapping, low-memory decoder or boot node. The boot node's reset gates,
+  power control and DRAM controller overlap blocks the board already models on
+  their own. The catalog ROM record (64 KiB, issue #355) is unchanged.
+- **REC with settings** needs core 1 to wait until core 0 has cleared the
+  handoff, as it does behind the ROM. The header comes from sub-CPU registers
+  0x50..0x5f.
 
 ## Local evidence
 
@@ -190,4 +297,5 @@ Screenshots and plans stay with the owner, outside Git: `runs/sd-boot-v1/` in
 the local firmware workspace (`xpro2-511-card-start-menu.png`,
 `xpro2-511-card-date-cleared.png`, `xpro2-511-card-rec.png`,
 `xt20-211-card-start-menu.png`, `xt20-211-card-rec.png`, both plans and the
-plan writer `make_plan.py`).
+plan writer `make_plan.py`). The boot ROM runs of
+this note and their traces are in `runs/rom-sd/`.

@@ -123,15 +123,60 @@ first read, so a trial that placed the profile in the NOR journal and the
 sub-CPU registers still showed START MENU. That trial was not kept. Where a
 real camera's loader gets the header is not established.
 
+## On a real camera (2026-12-22)
+
+The card above, without `FWUP0008.DAT`, was tried on a real X-Pro2 5.11
+(boot ROM SHA-256 `632445…`, the X-T2 4.41 ROM). The card was 32 GB or
+smaller and formatted in the camera; it was in slot 1. Before each try, the
+power switch was OFF, the battery was removed and reinserted, and the USB
+cable was unplugged. The buttons were held while the switch was turned on.
+
+| Card in slot 1           | Held at power-on                      | Result                                                                                     |
+| ------------------------ | ------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `ffsys.bin`+`ffboot.bin` | rear dial press + Fn (top)            | Black for about 15 s, card lamp off, then the shooting screen with a white parallelogram   |
+| none                     | rear dial press + Fn (top)            | Normal start                                                                               |
+| `ffsys.bin` only         | rear dial press + Fn (top)            | Stays black; the battery was removed                                                       |
+| `ffsys.bin`+`ffboot.bin` | rear dial press + DRIVE/Delete, VIEW MODE, AE-L, AF-L, Q, PLAY, front dial press | Normal start                                                     |
+| `ffsys.bin`+`ffboot.bin` | DISP/BACK                             | FIRMWARE UPGRADE screen (`boot.firmware_update`); the battery was removed                 |
+
+The ROM takes the card path only with rear dial press + Fn. With `ffsys.bin`
+alone it never returns to the installed firmware. With both files it waits
+about as long as reading the 40 MB `ffboot.bin` takes, and the camera then
+runs. So the running firmware is the card image, not a fallback to flash. A
+first sweep with the USB cable plugged in started normally with every chord,
+including this one: `usb: false` matters.
+
+The catalog wires the two buttons to the pins the X-T2 uses: the rear dial
+press is `controls-gpio-0-13` and the top Fn button (`movie_record_button`,
+key `FUNCTION`) is `controls-gpio-0-14`, the X-T2 `fn1_button` and X-T20
+`delete_button` pin. The chord for `catalog/bodies/xpro2/controls.json`
+would be:
+
+```json
+"sd": {
+  "usb": false,
+  "hold": [{ "id": "rear_command_dial.press" }, { "id": "movie_record_button" }]
+}
+```
+
+It is not added here: `recipes_match_catalog_identities_and_generation`
+requires `catalog/recovery/recipes.generated.json` to carry the same chord,
+and that file's generator is not in the repository.
+
+The camera reached the shooting screen without the first-start screens the
+emulator shows, so on hardware the card start does receive the settings
+header. After the card starts, the owner's settings, date and time were
+unchanged on the next normal start. The white parallelogram is not explained
+yet.
+
 ## What remains
 
-- **`boot.sd` chord (hardware).** Each body's chord differs (X-T20 front dial
-  press + DELETE, X-T2 rear dial press + Fn1, X-H1 rear dial press + LCD
-  backlight). The X-Pro2's is unknown, and so is which slot the ROM reads.
-  NEXT-STEPS step 4 (physical NOR/SD selection and button release behavior)
-  covers it. Without it `availability("xpro2-511")` offers no SD boot controls.
+- **`boot.sd` chord.** Found on hardware (above): rear dial press + Fn, USB
+  unplugged, slot 1. It still needs declaring in `controls.json` together with a
+  regenerated recovery recipe.
 - **Boot ROM.** The emulator start skips the ROM, as the X-T20's does. It shows
-  the card image runs to REC, not that an X-Pro2 ROM loads it.
+  the card image runs to REC; the camera result above shows the X-Pro2 ROM
+  loading it.
   `bindings/python/tests/test_xpp_rom_sd.py` runs a GFX 50R (Agate) ROM read
   through a card load. Using such a borrowed ROM for the X-Pro2 would be a
   reference model only. The repository's rule is not to mistake a reference

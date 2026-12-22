@@ -44,6 +44,14 @@ the emulator was at REC. Some differences come from that alone.
 so the running firmware fills them after the update's defaults. The generated
 record needs its generator, not a hand edit.
 
+Resolved in `scripts/locators/xpp_settings_profile.py`: the `0xFF` is what a
+new record carries (the stock initializer `0xb9a80c` fills the record with
+`0xFF` before it copies the 3,668 bytes of defaults, and the writer leaves
+those 32 bytes as they are). The camera's bytes are runtime values: `0xb9c34c`
+stores a halfword at `+3928` before each write, which is why it differs in 18
+of 19 records. The record keeps `0xFF` for a first record and names the
+runtime store in its basis.
+
 ## What the emulator lacks
 
 1. **Factory configuration.** The first `0x40000` bytes of the mirror copy the

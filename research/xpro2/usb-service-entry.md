@@ -298,8 +298,10 @@ from or written to camera memory.
 `0x4d41000` (81006592) with capacity `0x80020`. The capacity matches; the
 base does not. The camera answers 0, the value the catalog already records
 for X-T2 4.41, X-T20 2.11 and GFX 50R 3.11. A flash backup would stop at bulk qualification ("Bulk source or
-capacity differs from the located facts") until the maintainers regenerate
-that record with `query_base` 0.
+capacity differs from the located facts") until that record had `query_base` 0.
+`scripts/locators/xpp_bulk.py` now ports the record from the X-T20 2.11 one
+(it reproduces the X-T20, X-T2 and GFX 50R records) and keeps the reference's
+`query_base` 0; every code check and the base `0x4d41000` are unchanged.
 
 ## Not yet done
 

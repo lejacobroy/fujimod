@@ -2,9 +2,9 @@
 
 Locators run a stock routine to read its answers, as the maintainer's
 locators do, instead of copying addresses out of a disassembly. Only the
-data-processing, load/store, branch and stack instructions such routines use
-are decoded; anything else stops the run with its address, so a routine that
-grows beyond them fails loudly rather than answering wrongly.
+data-processing, multiply, load/store, branch and stack instructions such
+routines use are decoded; anything else stops the run with its address, so a
+routine that grows beyond them fails loudly rather than answering wrongly.
 """
 
 import struct
@@ -166,6 +166,14 @@ class Cpu:
                         return pc + 4
                 self.r[14] = pc + 4
             return target
+        if word & 0x0FC000F0 == 0x00000090:  # mul, mla
+            if word & (1 << 20):
+                raise Unsupported(f"flag-setting multiply at {pc:#x}")
+            product = self.r[word & 0xF] * self.r[(word >> 8) & 0xF]
+            if word & (1 << 21):
+                product += self.r[(word >> 12) & 0xF]
+            self.r[(word >> 16) & 0xF] = product & MASK
+            return pc + 4
         if word & 0x0FF00000 == 0x03000000:  # movw
             self.r[(word >> 12) & 0xF] = movw_value(word)
             return pc + 4

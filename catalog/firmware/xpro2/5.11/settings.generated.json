@@ -1235,6 +1235,15 @@
           10
         ]
       }
+    },
+    "function_buttons": {
+      "store": "main",
+      "offset": 347,
+      "values": {
+        "function_0_image_size": [
+          4
+        ]
+      }
     }
   },
   "sections": []

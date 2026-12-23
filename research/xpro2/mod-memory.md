@@ -20,12 +20,12 @@ locator, as references: the script reproduces each range they locate and
 their `dram_size`. Unit tests on a synthetic update are in
 `scripts/locators/test_xpp_memory_reservations.py`.
 
-| Reservation | Range | Source |
-|---|---|---|
-| `font_library` | `0x6f0000` + `0x90330` | Font table `0x221097c`: `FONT_ICON.FDL` (`0x9032e` bytes) loads at `0x6f0000`, the start of section row 2 (`0x90330` bytes). |
-| `language_fonts` | `0x790000` + `0x160000` | The seven other `FONT_*.FDL` files load at `0x790000`. The NOR load table at `0xe03a20` (rows `nor_offset, 64 KiB blocks, address`, loader `0xb94fec`) has seven rows to `0x790000`; the largest is `0x2130000`, 0x16 blocks. |
-| `configuration` | `0x2668000` + `0x420000` | `0xb94e18` stores `0x2668000` in `cfgdata_location` `0xea7eb8`, and `0xb94e8c` clears `0x420000` bytes there. The mirror starts above the overlay bank (`0x1fb8000` + `0x6a7000`), so no section's bss covers it. |
-| `dram_size` | 1 GiB | The body's `dram_bytes` (below). |
+| Reservation      | Range                    | Source                                                                                                                                                                                                                        |
+| ---------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `font_library`   | `0x6f0000` + `0x90330`   | Font table `0x221097c`: `FONT_ICON.FDL` (`0x9032e` bytes) loads at `0x6f0000`, the start of section row 2 (`0x90330` bytes).                                                                                                  |
+| `language_fonts` | `0x790000` + `0x160000`  | The seven other `FONT_*.FDL` files load at `0x790000`. The NOR load table at `0xe03a20` (rows `nor_offset, 64 KiB blocks, address`, loader `0xb94fec`) has seven rows to `0x790000`; the largest is `0x2130000`, 0x16 blocks. |
+| `configuration`  | `0x2668000` + `0x420000` | `0xb94e18` stores `0x2668000` in `cfgdata_location` `0xea7eb8`, and `0xb94e8c` clears `0x420000` bytes there. The mirror starts above the overlay bank (`0x1fb8000` + `0x6a7000`), so no section's bss covers it.             |
+| `dram_size`      | 1 GiB                    | The body's `dram_bytes` (below).                                                                                                                                                                                              |
 
 The REC snapshot corroborates each range. `0x6f0000` + `0x90330` equals section
 row 2 byte for byte. `0x790000` holds NOR `0x2530000` (4 blocks, the Latin
@@ -83,11 +83,11 @@ The X-Processor Pro kernel is ThreadX behind a µITRON layer (`cre_mpl`
 most 16 pools, `[0x5b998]`). At REC there are three byte pools (ThreadX id
 `'BYTE'`):
 
-| Pool | Area | Created by | Use |
-|---|---|---|---|
-| `uiSYSM` | `0x16c014` + `0x1000` | `0x5593c` | kernel objects (`0x558bc`) |
+| Pool       | Area                    | Created by               | Use                                                                           |
+| ---------- | ----------------------- | ------------------------ | ----------------------------------------------------------------------------- |
+| `uiSYSM`   | `0x16c014` + `0x1000`   | `0x5593c`                | kernel objects (`0x558bc`)                                                    |
 | `uiMPL001` | `0x102782c` + `0x6c000` | `0xba1538` (static area) | per-task mailboxes `0xba0a00`, and all 116 fixed-size pools `uiMPFnnn` at REC |
-| `uiMPL002` | `0xf5d214` + `0x95400` | `0xba1584` (static area) | message storage `0xb9fd74` |
+| `uiMPL002` | `0xf5d214` + `0x95400`  | `0xba1584` (static area) | message storage `0xb9fd74`                                                    |
 
 The init routine `0xba14b4` creates both static pools, and `0xba90dc` calls it
 just after clearing section 5's bss. Both pools lie inside that bss
@@ -120,12 +120,12 @@ in `catalog/generation.generated.json`, unchanged on current upstream.
 Its `facts` table, the "Function index built and facts located" analysis
 (13 of 23), is unavailable. The X-T20's is available:
 
-| Locator | Pipeline reason | Note |
-|---|---|---|
-| `ui_mode`, `ui_modes`, `remote_menu` | `0xabbc3c`: UI mode family lacks its expected current-mode load | X-Pro2 `0xabbc3c` reads the UI mode byte `0x10a7fbc` (the `rec-readiness` record's `ui_mode`) and refuses when byte `0x10a8339` is 1, then tests `(mode & 0xfd) == 4`. X-T20 `0xbf02d8` reads `0x11cf044` and also allows modes 3 and 5. The routine exists, but in a variant the verifier does not accept. |
-| `menu_cursor` | `menu_cursor_set_node`: 0 candidates | not investigated |
-| `framebuffer` | static inspection cannot confirm a live framebuffer | needs a runtime scanout fact |
-| `ff80_limits`, `usb_normal_ids`, `app80`, `service_entry`, `debug_enable`, `service_exit` | service-mode and USB command locators | out of scope for this work |
+| Locator                                                                                   | Pipeline reason                                                 | Note                                                                                                                                                                                                                                                                                                        |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ui_mode`, `ui_modes`, `remote_menu`                                                      | `0xabbc3c`: UI mode family lacks its expected current-mode load | X-Pro2 `0xabbc3c` reads the UI mode byte `0x10a7fbc` (the `rec-readiness` record's `ui_mode`) and refuses when byte `0x10a8339` is 1, then tests `(mode & 0xfd) == 4`. X-T20 `0xbf02d8` reads `0x11cf044` and also allows modes 3 and 5. The routine exists, but in a variant the verifier does not accept. |
+| `menu_cursor`                                                                             | `menu_cursor_set_node`: 0 candidates                            | not investigated                                                                                                                                                                                                                                                                                            |
+| `framebuffer`                                                                             | static inspection cannot confirm a live framebuffer             | needs a runtime scanout fact                                                                                                                                                                                                                                                                                |
+| `ff80_limits`, `usb_normal_ids`, `app80`, `service_entry`, `debug_enable`, `service_exit` | service-mode and USB command locators                           | out of scope for this work                                                                                                                                                                                                                                                                                  |
 
 `progress`, `first-start` and `controls` also report "No catalog firmware and
 body record is published". The X-Pro2 records exist on this branch, so the

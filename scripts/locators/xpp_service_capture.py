@@ -30,6 +30,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from xpp_image import Image
@@ -68,7 +69,7 @@ def require(condition: bool, what: str) -> None:
         raise SystemExit(f"anchor not located by its instructions: {what}")
 
 
-def verify_anchors(image: Image, anchors: dict) -> None:
+def verify_anchors(image: Image, anchors: dict[str, Any]) -> None:
     reader = anchors["configuration_reader"]["address"]
     getbyte = reader + 0x84
     pointer = anchors["configuration_pointer_word"]
@@ -102,7 +103,7 @@ def verify_anchors(image: Image, anchors: dict) -> None:
     require(image.mapped(marker) is False, "the flash driver marker is runtime state")
 
 
-def mirror_extent(image: Image, anchors: dict) -> tuple[int, int]:
+def mirror_extent(image: Image, anchors: dict[str, Any]) -> tuple[int, int]:
     """The configuration mirror's address and size, from the routine that allocates it.
 
     The routine stores the mirror's address in the pointer word, then clears the whole
@@ -134,9 +135,9 @@ def mirror_extent(image: Image, anchors: dict) -> tuple[int, int]:
     return address, immediate(word(clear + 16))
 
 
-def extents(image: Image) -> list[dict]:
+def extents(image: Image) -> list[dict[str, object]]:
     """Loaded images, bss and the mirror, as named memory extents."""
-    result = []
+    result: list[dict[str, object]] = []
     for index, address, size, end, bss, _, _, _, _ in image.rows:
         if address == 0:
             continue  # the overlay bank's source row, laid out below
@@ -168,7 +169,7 @@ def extents(image: Image) -> list[dict]:
     return result
 
 
-def build(inputs: dict, update: Path) -> dict[str, dict]:
+def build(inputs: dict[str, Any], update: Path) -> dict[str, dict[str, object]]:
     image = Image(update)
     anchors = inputs["anchors"]
     verify_anchors(image, anchors)

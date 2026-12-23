@@ -1,12 +1,6 @@
 {
   "firmware_id": "xpro2-511",
-  "complete": [
-    "configuration-mirror",
-    "bss-0",
-    "bss-3",
-    "bss-4",
-    "bss-6"
-  ],
+  "complete": ["configuration-mirror", "bss-0", "bss-3", "bss-4", "bss-6"],
   "partial": [
     {
       "name": "bss-5",

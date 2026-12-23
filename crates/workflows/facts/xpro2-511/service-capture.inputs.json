@@ -7,10 +7,7 @@
   "product": "X-Pro2",
   "internal_version": "2.45",
   "entry": {
-    "physical_keys": [
-      "8DIR_U",
-      "S2"
-    ],
+    "physical_keys": ["8DIR_U", "S2"],
     "usb_condition": "Power on with the focus stick held up and the shutter button fully pressed; the camera then enumerates as 04cb:ff80."
   },
   "read_gate": {

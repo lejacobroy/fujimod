@@ -242,6 +242,7 @@ class Cpu:
         moved = (base + offset if up else base - offset) & MASK
         address = moved if pre else base
         size = 1 if byte else 4
+        value = 0
         if load:
             value = self.load(address, size)
         else:

@@ -41,6 +41,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -109,7 +110,7 @@ def accesses(image: Image, base: int, data: bytes) -> Iterator[tuple[int, int]]:
     """Yield (address, effective address) for every load or store whose
     address the preceding constant-building instructions determine."""
     count = len(data) // 4
-    words = struct.unpack_from(f"<{count}I", data)
+    words = cast(tuple[int, ...], struct.unpack_from(f"<{count}I", data))
     known: dict[int, int] = {}
     for index, word in enumerate(words):
         pc = base + 4 * index
@@ -152,6 +153,7 @@ def accesses(image: Image, base: int, data: bytes) -> Iterator[tuple[int, int]]:
             else:
                 offset = known.get(word & 0xF)
             if rn == 15 and load and is_transfer(word) and not word & (1 << 25):
+                assert offset is not None
                 literal = (pc + 8 + (offset if up else -offset)) & MASK
                 if image.mapped(literal) and image.mapped(literal + 3):
                     known[rd] = image.word(literal)
@@ -189,7 +191,7 @@ def resolve(code: Code, place: int) -> int | None:
     return None
 
 
-def port_word(reference: Code, target: Code, word: dict) -> int:
+def port_word(reference: Code, target: Code, word: dict[str, int]) -> int:
     low = word["address"]
     high = low + word["bytes"]
     votes: Counter[int] = Counter()
@@ -216,7 +218,9 @@ def port_word(reference: Code, target: Code, word: dict) -> int:
     return address
 
 
-def port_check(reference: Code, target: Code, check: dict) -> dict:
+def port_check(
+    reference: Code, target: Code, check: dict[str, Any]
+) -> dict[str, object]:
     address, size = check["address"], check["size"]
     base, data = reference.image.unit(address)
     needle = packed(data[address - base : address - base + size - size % 4])

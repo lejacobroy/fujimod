@@ -310,6 +310,9 @@ async fn run() -> Result<(), Failure> {
     };
     let facts = Facts::from_json(&fs::read_to_string(facts_path)?)?;
     let ranges: Ranges = serde_json::from_str(&fs::read_to_string(ranges_path)?)?;
+    if ranges.firmware_id != facts.firmware_id || ranges.firmware_sha256 != facts.firmware_sha256 {
+        return Err("The ranges and the facts name different firmware".into());
+    }
     let wanted: Vec<Extent> = ranges
         .ranges
         .iter()

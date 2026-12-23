@@ -30,6 +30,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -42,7 +43,7 @@ def record_folder(body: str, version: str) -> Path:
     return ROOT / "catalog/firmware" / body / version
 
 
-def defaults(image: Image, record: dict) -> tuple[bytes, int]:
+def defaults(image: Image, record: dict[str, Any]) -> tuple[bytes, int]:
     main = record["profile"]["records"]["main"]
     source = main["defaults"]
     data = image.read(source["address"], source["size"])
@@ -51,10 +52,10 @@ def defaults(image: Image, record: dict) -> tuple[bytes, int]:
             f"{record['firmware_id']}: main profile defaults at "
             f"{source['address']:#x} differ from the record"
         )
-    return data, main["defaults_offset"]
+    return data, cast(int, main["defaults_offset"])
 
 
-def verified(image: Image, body: str, version: str) -> dict:
+def verified(image: Image, body: str, version: str) -> dict[str, Any]:
     folder = record_folder(body, version)
     firmware = json.loads((folder / "firmware.json").read_text())
     identity = firmware_id(body, version)
@@ -71,8 +72,12 @@ class Alignment:
 
 
 def port(
-    name: str, setting: dict, reference: dict, target: dict, runs: Alignment
-) -> dict:
+    name: str,
+    setting: dict[str, Any],
+    reference: dict[str, Any],
+    target: dict[str, Any],
+    runs: Alignment,
+) -> dict[str, Any]:
     width = {len(value) for value in setting["values"].values()}
     if len(width) != 1:
         sys.exit(f"{name}: values of different widths")

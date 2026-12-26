@@ -57,6 +57,8 @@ struct State {
     present: bool,
     sharing: bool,
     needs_reopen: bool,
+    /// Shut down by its host. Only an explicit reopen opens it again.
+    closed: bool,
     generation: u64,
     watchers: Vec<async_channel::Sender<OwnerEvent>>,
     log: crate::owner_log::Recorder,
@@ -73,6 +75,17 @@ pub struct DeviceOwner {
     operation: async_lock::Mutex<()>,
     claim_lock: Arc<async_lock::Mutex<()>>,
     shutdown_lock: async_lock::Mutex<()>,
+}
+impl State {
+    /// Present again after a disconnect, not yet reopened, and not shut down.
+    fn reopens_on_use(&self) -> bool {
+        self.present && self.needs_reopen && !self.closed
+    }
+    /// A disconnect resets the camera, and reopening after it lifts the fence,
+    /// so only a fence since the last connection is reported.
+    fn fence_stands(&self) -> bool {
+        self.fenced && !self.needs_reopen
+    }
 }
 impl std::fmt::Debug for DeviceOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -187,7 +200,7 @@ impl DeviceOwner {
             present: state.present,
             open: !state.stopped,
             sharing: state.sharing,
-            fenced: state.fenced,
+            fenced: state.fence_stands(),
             session_owner: state.claim.as_ref().map(|claim| match claim {
                 Claim::Local(_) => SessionOwner::Local {
                     tool: state.local_tool.clone(),
@@ -244,11 +257,17 @@ impl DeviceOwner {
         state.watchers.push(sender);
         receiver
     }
+    /// Whether `info` is this owner's camera returning. Without a serial
+    /// number two cameras of one model look the same and either could be the
+    /// one that left, so a serial-less camera is never identified: it gets an
+    /// owner of its own.
     fn identifies(&self, info: &nusb::DeviceInfo) -> bool {
+        let serial = self.descriptor.serial.as_deref().filter(|s| !s.is_empty());
         self.info.is_some()
+            && serial.is_some()
             && self.descriptor.vendor_id == info.vendor_id()
             && self.descriptor.product_id == info.product_id()
-            && self.descriptor.serial.as_deref() == info.serial_number()
+            && serial == info.serial_number()
     }
     pub fn set_present(&self, present: bool) {
         let mut state = self.state.lock().unwrap();
@@ -309,6 +328,7 @@ impl DeviceOwner {
             return Err(error("USB device disconnected while reopening"));
         }
         state.stopped = false;
+        state.closed = false;
         if needs_reopen {
             state.needs_reopen = false;
             state.fenced = false;
@@ -365,6 +385,15 @@ impl DeviceOwner {
         }
         drop(state);
         self.publish();
+    }
+    /// A camera that came back while a session still held it cannot reopen at
+    /// once (`reopen` refuses while the claim is held). Its next session or
+    /// remote Open reopens it instead, unless its host shut it down.
+    async fn reopen_returned(&self) -> Result<()> {
+        if self.state.lock().unwrap().reopens_on_use() {
+            self.reopen().await?;
+        }
+        Ok(())
     }
     fn available(state: &State) -> Result<()> {
         if !state.present {
@@ -430,6 +459,7 @@ impl DeviceOwner {
         selection: Selection,
     ) -> Result<(LocalLease, UsbInterface)> {
         self.validate_selection(selection)?;
+        self.reopen_returned().await?;
         let guard = self.claim_lock.try_lock_arc().ok_or_else(|| error("Camera is in use by another session. Wait for its controller to release the device."))?;
         let id = {
             let mut state = self.state.lock().unwrap();
@@ -481,6 +511,7 @@ impl DeviceOwner {
         {
             let mut state = self.state.lock().unwrap();
             state.stopped = true;
+            state.closed = true;
             state.sharing = false;
             if matches!(state.claim, Some(Claim::Remote(_))) {
                 state
@@ -517,6 +548,7 @@ impl DeviceOwner {
                 interface,
                 alternate,
             })?;
+            self.reopen_returned().await?;
             {
                 let guard = self.claim_lock.try_lock_arc().ok_or_else(|| error("Camera is in use by another session. Wait for its controller to release the device."))?;
                 let mut state = self.state.lock().unwrap();
@@ -751,6 +783,20 @@ impl DeviceOwner {
         Ok(reply)
     }
 }
+/// Await every step in order, whatever each returns, then report the first
+/// failure.
+async fn every<E>(
+    steps: impl IntoIterator<Item = impl Future<Output = std::result::Result<(), E>>>,
+) -> std::result::Result<(), E> {
+    let mut first = None;
+    for step in steps {
+        if let Err(failure) = step.await {
+            first.get_or_insert(failure);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 fn transfer_error(value: nusb::transfer::TransferError) -> String {
     match value {
         nusb::transfer::TransferError::Stall => "stall".into(),
@@ -814,11 +860,11 @@ impl Exporter {
             d.stop_sharing();
         }
     }
+    /// Shut every device down, even after one fails: a disconnected camera
+    /// can refuse to release its interface, and that must not leave the other
+    /// cameras claimed. Returns the first failure.
     pub async fn shutdown(&self) -> Result<()> {
-        for d in self.devices.values() {
-            d.shutdown().await?;
-        }
-        Ok(())
+        every(self.devices.values().map(|d| d.shutdown())).await
     }
     pub async fn handle(&self, controller: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let Message::Execute {
@@ -875,6 +921,7 @@ impl DeviceOwners {
     /// owner with the same identity takes it, so its sessions and share resume.
     pub async fn connected(&self, info: nusb::DeviceInfo) {
         let mut devices = self.devices.lock().await;
+        Self::evict_unused(&mut devices.1);
         let owner = match devices.1.get(&info.id()) {
             Some(owner) => owner.clone(),
             None => match Self::returning(&mut devices.1, info) {
@@ -883,6 +930,12 @@ impl DeviceOwners {
             },
         };
         owner.set_present(true);
+    }
+    /// Forget absent owners that only this registry holds: no session, share or
+    /// device handle can resume through them, so a returning camera starts a
+    /// new owner instead.
+    fn evict_unused(devices: &mut HashMap<nusb::DeviceId, Arc<DeviceOwner>>) {
+        devices.retain(|_, owner| Arc::strong_count(owner) > 1 || owner.status().present);
     }
     /// Move the absent owner that identifies `info` to its new host id.
     fn returning(
@@ -899,12 +952,15 @@ impl DeviceOwners {
         Some(owner)
     }
     pub async fn disconnected(&self, id: nusb::DeviceId) {
-        if let Some(owner) = self.devices.lock().await.1.get(&id) {
+        let mut devices = self.devices.lock().await;
+        if let Some(owner) = devices.1.get(&id) {
             owner.set_present(false);
         }
+        Self::evict_unused(&mut devices.1);
     }
     pub async fn get(&self, info: nusb::DeviceInfo) -> Result<Arc<DeviceOwner>> {
         let mut devices = self.devices.lock().await;
+        Self::evict_unused(&mut devices.1);
         if let Some(owner) = devices.1.get(&info.id()).cloned() {
             if !owner.status().open {
                 owner.reopen().await?;
@@ -924,5 +980,31 @@ impl DeviceOwners {
         let owner = DeviceOwner::open(info, id).await?;
         devices.1.insert(key, owner.clone());
         Ok(owner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::every;
+    use std::cell::RefCell;
+
+    #[test]
+    fn every_step_runs_after_a_failure_and_the_first_failure_is_reported() {
+        let ran = RefCell::new(Vec::new());
+        let step = |id: u8, result: Result<(), &'static str>| {
+            let ran = &ran;
+            async move {
+                ran.borrow_mut().push(id);
+                result
+            }
+        };
+        let result = futures_lite::future::block_on(every([
+            step(1, Ok(())),
+            step(2, Err("first")),
+            step(3, Ok(())),
+            step(4, Err("second")),
+        ]));
+        assert_eq!(result, Err("first"));
+        assert_eq!(*ran.borrow(), [1, 2, 3, 4]);
     }
 }

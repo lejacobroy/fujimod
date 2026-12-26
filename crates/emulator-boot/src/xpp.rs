@@ -809,6 +809,7 @@ fn block_register_layouts(
             | BlockDevice::ByteI2c { .. }
             | BlockDevice::UnmodeledBusDrain { .. }
             | BlockDevice::BankCommand { .. }
+            | BlockDevice::PowerHold { .. }
             | BlockDevice::RegisterStorage { .. } => {}
         }
     }
@@ -1045,6 +1046,8 @@ fn serial_nodes(
         if reset.sub_cpu.is_some()
             || reset.battery_gauge.is_some()
             || reset.lens.is_some()
+            || reset.stepper_driver.is_some()
+            || reset.stabilizer.is_some()
             || !reset.idle_serial_ports.is_empty()
         {
             return Err("serial peers require the serial port map".into());
@@ -1053,8 +1056,13 @@ fn serial_nodes(
     };
     let mut claimed = Vec::new();
     let mut claim = |port: u64, label: &str| {
-        if !ports.bases.contains(&port) || claimed.contains(&port) {
-            return Err(format!("{label} port {port:#x} is not a free serial port"));
+        if !ports.bases.contains(&port) {
+            return Err(format!("{label} port {port:#x} is not a serial port"));
+        }
+        if claimed.contains(&port) {
+            return Err(format!(
+                "{label} port {port:#x} is already claimed by another serial peer"
+            ));
         }
         claimed.push(port);
         Ok(())
@@ -1062,7 +1070,19 @@ fn serial_nodes(
     if let Some(lens) = &reset.lens {
         claim(lens.port, "lens")?;
     }
-    if let Some(sub_cpu) = &reset.sub_cpu {
+    if let Some(stepper) = &reset.stepper_driver {
+        claim(stepper.port, "stepper driver")?;
+    }
+    // A stepper driver behind a chip select shares its port with that port's peer.
+    let shared = |port: u64| {
+        reset
+            .stepper_driver
+            .as_ref()
+            .is_some_and(|stepper| stepper.select.is_some() && stepper.port == port)
+    };
+    if let Some(sub_cpu) = &reset.sub_cpu
+        && !shared(sub_cpu.port)
+    {
         claim(sub_cpu.port, "sub-CPU")?;
     }
     if let Some(gauge) = &reset.battery_gauge
@@ -1070,60 +1090,39 @@ fn serial_nodes(
             .sub_cpu
             .as_ref()
             .is_some_and(|sub_cpu| sub_cpu.port == gauge.port)
+        && !shared(gauge.port)
     {
         claim(gauge.port, "battery gauge")?;
     }
     for idle in &reset.idle_serial_ports {
-        claim(idle.port, "idle serial")?;
+        if !shared(idle.port) {
+            claim(idle.port, "idle serial")?;
+        }
+    }
+    if let Some(stabilizer) = &reset.stabilizer {
+        claim(stabilizer.port, "stabilizer")?;
     }
     if !extra.is_empty() && reset.sub_cpu.is_none() {
         return Err("sub-CPU registers require a declared sub-CPU".into());
     }
     let mut nodes = Vec::new();
     for (n, &base) in ports.bases.iter().enumerate() {
-        if reset.lens.as_ref().is_some_and(|lens| lens.port == base) {
+        if reset.lens.as_ref().is_some_and(|lens| lens.port == base)
+            || reset
+                .stabilizer
+                .as_ref()
+                .is_some_and(|stabilizer| stabilizer.port == base)
+        {
             continue;
         }
-        let gauge_registers = reset
-            .battery_gauge
+        if reset
+            .stepper_driver
             .as_ref()
-            .filter(|gauge| gauge.port == base)
-            .map(|gauge| {
-                gauge
-                    .registers
-                    .iter()
-                    .map(|r| (r.register, r.value))
-                    .collect::<Vec<_>>()
-            });
-        let peer = if let Some(sub_cpu) = reset.sub_cpu.as_ref().filter(|s| s.port == base) {
-            let mut registers: Vec<Value> = sub_cpu
-                .registers
-                .iter()
-                .map(|r| json!([r.register, r.value]))
-                .collect();
-            registers.extend(extra.iter().map(|&(r, v)| json!([r, v])));
-            let mut peer = json!({
-                "kind": "registers",
-                "registers": registers,
-                "clock": sub_cpu.clock.as_ref().map(|c| json!({
-                    "first": c.first, "hold": c.hold,
-                    "seconds": c.seconds, "ticks_per_second": c.ticks_per_second,
-                })),
-            });
-            if let Some(registers) = gauge_registers {
-                peer["frames"] = json!(registers);
-            }
-            peer
-        } else if let Some(registers) = gauge_registers {
-            json!({
-                "kind": "frames",
-                "registers": registers,
-            })
-        } else if reset.idle_serial_ports.iter().any(|idle| idle.port == base) {
-            json!({ "kind": "idle" })
-        } else {
-            json!({ "kind": "none" })
-        };
+            .is_some_and(|stepper| stepper.port == base)
+        {
+            continue;
+        }
+        let peer = serial_peer(reset, extra, base)?;
         nodes.push(json!({
             "name": format!("serial{n}"),
             "model": { "kind": "serial-port", "base": base, "peer": peer },
@@ -1172,6 +1171,69 @@ fn declare_serial_status(nodes: &mut [Value], body: &Body, soc: &Soc) -> Result<
         node["model"]["peer"]["status"] = json!(registers);
     }
     Ok(())
+}
+
+/// The declared peer of the serial port at `base`.
+fn serial_peer(reset: &HardwareReset, extra: &[(u8, u8)], base: u64) -> Result<Value, String> {
+    let gauge_registers = reset
+        .battery_gauge
+        .as_ref()
+        .filter(|gauge| gauge.port == base)
+        .map(|gauge| {
+            gauge
+                .registers
+                .iter()
+                .map(|r| (r.register, r.value))
+                .collect::<Vec<_>>()
+        });
+    let gauge_frame_bytes = reset
+        .battery_gauge
+        .as_ref()
+        .filter(|gauge| gauge.port == base)
+        .and_then(|gauge| gauge.frame_bytes);
+    let peer = if let Some(sub_cpu) = reset.sub_cpu.as_ref().filter(|s| s.port == base) {
+        let mut registers: Vec<Value> = sub_cpu
+            .registers
+            .iter()
+            .map(|r| json!([r.register, r.value]))
+            .collect();
+        registers.extend(extra.iter().map(|&(r, v)| json!([r, v])));
+        let mut peer = json!({
+            "kind": "registers",
+            "registers": registers,
+            "clock": sub_cpu.clock.as_ref().map(|c| json!({
+                "first": c.first, "hold": c.hold,
+                "seconds": c.seconds, "ticks_per_second": c.ticks_per_second,
+            })),
+        });
+        if let Some(registers) = gauge_registers {
+            if gauge_frame_bytes.is_some() {
+                return Err("battery gauge frame length is not supported on a sub-CPU port".into());
+            }
+            peer["frames"] = json!(registers);
+        }
+        peer
+    } else if let Some(registers) = gauge_registers {
+        let mut peer = json!({
+            "kind": "frames",
+            "registers": registers,
+        });
+        if let Some(select) = reset.battery_gauge.as_ref().and_then(|g| g.select.as_ref()) {
+            peer["select"] = json!({
+                "port": select.port, "pin": select.pin,
+                "active_high": select.active_high,
+            });
+        }
+        if let Some(bytes) = gauge_frame_bytes {
+            peer["frame_bytes"] = json!(bytes);
+        }
+        peer
+    } else if reset.idle_serial_ports.iter().any(|idle| idle.port == base) {
+        json!({ "kind": "idle" })
+    } else {
+        json!({ "kind": "none" })
+    };
+    Ok(peer)
 }
 
 /// Whether an SD host's update port is one the device accepts: an aligned word
@@ -1357,13 +1419,33 @@ fn nodes(
         );
     }
     if let Some(timer) = &maps.interval_timer {
-        node(
-            "timers".into(),
-            json!({
-                "kind": "timer", "base": timer.base,
-                "routes": timer.routes.iter().map(|r| json!([r.channel, r.irq])).collect::<Vec<_>>(),
-            }),
+        let mut model = json!({
+            "kind": "timer", "base": timer.base,
+            "routes": timer.routes.iter().map(|r| json!([r.channel, r.irq])).collect::<Vec<_>>(),
+        });
+        // A motor can drive a quadrature encoder or a separate pulse counter.
+        let motors = reset
+            .stepper_driver
+            .iter()
+            .flat_map(|stepper| &stepper.motors);
+        let mut inputs: Vec<Value> = motors
+            .clone()
+            .filter_map(|m| m.encoder.as_ref())
+            .flat_map(|e| &e.counters)
+            .map(|c| json!([c.channel, c.rule]))
+            .collect();
+        inputs.extend(
+            motors
+                .filter_map(|m| m.step_counter)
+                .map(|(channel, _)| json!([channel, "pulse"])),
         );
+        if !inputs.is_empty() {
+            model["inputs"] = json!(inputs);
+        }
+        if let Some(pads) = &reset.pulse_pads {
+            model["outputs"] = json!(pads.outputs.iter().map(|o| o.0).collect::<Vec<_>>());
+        }
+        node("timers".into(), model);
     }
     let detected = sd_hosts
         .iter()
@@ -1887,6 +1969,28 @@ fn nodes(
             }),
         );
     }
+    if let Some(stabilizer) = &reset.stabilizer {
+        stabilizer.validate()?;
+        let replies = stabilizer
+            .replies
+            .iter()
+            .map(|&(id, data)| {
+                Ok::<_, String>((
+                    u32::try_from(id).map_err(|error| error.to_string())?,
+                    u16::try_from(data).map_err(|error| error.to_string())?,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        node(
+            "stabilizer".into(),
+            json!({
+                "kind": "stabilizer", "port": stabilizer.port,
+                "replies": replies, "power": stabilizer.power, "ready": stabilizer.ready,
+                "line": stabilizer.line, "ready_ticks": stabilizer.ready_ticks,
+                "release_ticks": stabilizer.release_ticks, "poll_ticks": stabilizer.poll_ticks,
+            }),
+        );
+    }
     if let Some(shutter) = &reset.shutter {
         node(
             "shutter".into(),
@@ -1895,6 +1999,54 @@ fn nodes(
                 "sensors": shutter.sensors, "line": shutter.line, "positions": shutter.positions,
                 "step_ticks": shutter.step_ticks, "poll_ticks": shutter.poll_ticks,
             }),
+        );
+    }
+    if let Some(stepper) = &reset.stepper_driver {
+        if maps.interval_timer.is_none() && stepper.motors.iter().any(|m| m.step_counter.is_some())
+        {
+            return Err("a step counter needs the interval timer".into());
+        }
+        let mut model = json!({
+            "kind": "stepper", "port": stepper.port, "step_ticks": stepper.step_ticks,
+            "motors": stepper.motors.iter().map(|m| {
+                let mut motor = json!({
+                    "command": m.command, "busy": m.busy, "sensor": m.sensor, "home": m.home,
+                });
+                if let Some(counter) = m.step_counter {
+                    motor["step_counter"] = json!(counter);
+                }
+                motor
+            }).collect::<Vec<_>>(),
+        });
+        let mut encoders = stepper
+            .motors
+            .iter()
+            .enumerate()
+            .filter_map(|(n, m)| m.encoder.as_ref().map(|e| (n, e)));
+        if let Some((motor, encoder)) = encoders.next() {
+            if encoders.next().is_some() {
+                return Err("a stepper driver turns at most one encoder".into());
+            }
+            if maps.interval_timer.is_none() {
+                return Err("a stepper encoder needs the interval timer".into());
+            }
+            model["encoder"] = json!({
+                "motor": motor, "phases": encoder.phases, "steps_per_edge": encoder.steps_per_edge,
+            });
+        }
+        if let Some(select) = stepper.select {
+            model["select"] = json!(select);
+            model["peer"] = serial_peer(reset, inputs.sub_cpu_registers, stepper.port)?;
+        }
+        node("stepper-driver".into(), model);
+    }
+    if let Some(pads) = &reset.pulse_pads {
+        if maps.interval_timer.is_none() {
+            return Err("timer pulse pads need the interval timer".into());
+        }
+        node(
+            "pulse-pads".into(),
+            json!({ "kind": "pulse-pads", "outputs": pads.outputs }),
         );
     }
     if let Some(keys) = &reset.key_lines {
@@ -3743,6 +3895,114 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(registers.last().unwrap(), &json!([0x70, 0xa5]));
+    }
+
+    #[test]
+    fn xh1_graph_declares_the_stabilizer_and_a_selected_gauge() {
+        let resolved = ResolvedConfiguration::bundled("xh1-215").unwrap();
+        let maps = block_register_layouts(
+            &resolved.reference.soc,
+            &body_board(&resolved).unwrap().block_overrides,
+        )
+        .unwrap();
+        let reset = resolved.hardware_inputs().unwrap().clone();
+        let serials = super::serial_nodes(&maps, &reset, &[]).unwrap();
+        // Serial4 belongs to the stabilizer, so no serial-port node claims it.
+        assert!(
+            serials
+                .iter()
+                .all(|node| node["model"]["base"] != 4294098944u64)
+        );
+        let gauge = serials
+            .iter()
+            .find(|node| node["model"]["base"] == 4294086656u64)
+            .unwrap();
+        assert_eq!(gauge["model"]["peer"]["kind"], "frames");
+        assert_eq!(
+            gauge["model"]["peer"]["select"],
+            json!({ "port": 12, "pin": 5, "active_high": true })
+        );
+        let starts = starts();
+        let assets = BTreeMap::from([(
+            "xh1-215-statistics-window".to_string(),
+            include_bytes!("../../../configurations/emulator/assets/xh1-215-statistics-window.bin")
+                .to_vec(),
+        )]);
+        let inputs = Inputs {
+            starts: &starts,
+            sub_cpu_registers: &[],
+            assets: &assets,
+            sensor_image: None,
+        };
+        let banks = ram_banks(&resolved.reference.soc.memory_regions);
+        let nodes = super::nodes(
+            &maps,
+            &reset,
+            resolved.dram_address_space_limit_bytes().unwrap(),
+            &banks,
+            &inputs,
+        )
+        .unwrap();
+        let stabilizer = nodes
+            .iter()
+            .find(|node| node["name"] == "stabilizer")
+            .unwrap();
+        assert_eq!(stabilizer["model"]["kind"], "stabilizer");
+        assert_eq!(stabilizer["model"]["port"], 4294098944u64);
+        assert_eq!(stabilizer["model"]["line"], 9);
+        assert_eq!(stabilizer["model"]["ready"], json!([0, 9]));
+        let _: fujimod_emulator_xpp::board::Node =
+            serde_json::from_value(stabilizer.clone()).unwrap();
+    }
+
+    #[test]
+    fn xh1_command_dials_rest_in_phase_three() {
+        // Both X-H1 command dials declare rest phase 3, the state the body
+        // drives at initialization; the X-T20 declaration above is unchanged.
+        let resolved = ResolvedConfiguration::bundled("xh1-215").unwrap();
+        let assets = BTreeMap::from([(
+            "xh1-215-statistics-window".to_string(),
+            include_bytes!("../../../configurations/emulator/assets/xh1-215-statistics-window.bin")
+                .to_vec(),
+        )]);
+        let assembly = assemble(
+            &resolved,
+            &Inputs {
+                starts: &starts(),
+                sub_cpu_registers: &[],
+                assets: &assets,
+                sensor_image: None,
+            },
+        )
+        .unwrap();
+        for name in ["controls-encoder-front", "controls-encoder-rear"] {
+            assert_eq!(
+                node(&assembly.devices, name)["options"]["rest_phase"],
+                json!(3),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_xh1_first_run_window_is_a_register_block_only_on_xh1() {
+        // The X-H1 pairing screen, reached on a first-run boot, writes and
+        // reads the window at 0xfff1e000; only the X-H1 body declares it.
+        for (configuration, expected) in [("xh1-215", true), ("xt20-211", false)] {
+            let resolved = ResolvedConfiguration::bundled(configuration).unwrap();
+            let maps = block_register_layouts(
+                &resolved.reference.soc,
+                &body_board(&resolved).unwrap().block_overrides,
+            )
+            .unwrap();
+            assert_eq!(
+                maps.register_blocks
+                    .iter()
+                    .any(|block| block.base == 0xfff1_e000),
+                expected,
+                "{configuration} window 0xfff1e000"
+            );
+        }
     }
 
     #[test]

@@ -46,6 +46,9 @@ pub struct Names {
     /// The eye sensor control and the control bus node and target address of its proximity
     /// sensor.
     pub eye_sensor: Option<((String, String), (String, u8))>,
+    /// The touch screen control and its panel: the control bus node that carries the touch
+    /// controller, and the panel's width and height.
+    pub touch_screen: Option<((String, String), (String, u16, u16))>,
     /// The mounted lens's aperture ring, when the catalog binds its positions.
     pub lens_aperture_ring: Option<LensRing>,
     pub rear_dial: Option<(String, String)>,
@@ -641,6 +644,29 @@ pub fn compile(
     if let Some(dial) = &options.fn_dial {
         rotary(&names.fn_dial, nodes.fn_dial.as_ref(), dial.edges_per_step)?;
     }
+    if let Some(((id, label), (node, width, height))) = &names.touch_screen {
+        catalog.push(ControlInput {
+            id: id.clone(),
+            label: label.clone(),
+            kind: "touch".into(),
+            supported: true,
+            unavailable: None,
+            positions: None,
+            initial: None,
+            power_on_position: None,
+            relative: None,
+            width: Some(*width),
+            height: Some(*height),
+            stages: None,
+        });
+        interfaces.push(Interface::Touch {
+            id: id.clone(),
+            node: node.clone(),
+            width: *width,
+            height: *height,
+            offsets: [0, 0],
+        });
+    }
     Ok(Panel {
         wiring: Spec { controls, circuits },
         confirmation: contact_driver::Spec {
@@ -858,6 +884,8 @@ mod tests {
             ("fn1_button", 12, 2869),
             ("fn2_button", 12, 2230),
             ("fn3_button", 11, 2230),
+            ("wb_button", 12, 3439),
+            ("secondary_monitor_backlight_button", 5, 391),
         ] {
             let pressed = switches.transition(id, "pressed").unwrap();
             assert!(
@@ -1049,45 +1077,58 @@ mod tests {
     }
 
     #[test]
-    fn xh2s_declares_two_eye_sensor_poses() {
-        let resolved = ResolvedConfiguration::bundled("xh2s-730").unwrap();
-        let options = crate::ladder_controls::ladders(&resolved).unwrap().unwrap();
-        let names = crate::ladder_controls::panel_names(&resolved).unwrap();
-        let nodes = Nodes {
-            adc: "adc".into(),
-            gpio: "gpio".into(),
-            power: ("spi".into(), 0),
-            rear_dial: None,
-            front_dial: None,
-            fn_dial: None,
-        };
-        let panel = compile(
-            &options,
-            &names,
-            &nodes,
-            &Idle {
-                adc: &[4095; 15],
-                register: &|_| Ok(0),
-            },
-            1_000_000_000,
-        )
-        .unwrap();
-        let switches = SwitchPanel::new(panel.wiring).unwrap();
-        assert_eq!(switches.positions()["eye_sensor"], "away");
-        let near = switches.transition("eye_sensor", "near").unwrap();
-        assert!(near.signals().unwrap().contains(&Signal::Proximity {
-            node: "0xff925000".into(),
-            address: 0x39,
-            sample: 1023,
-        }));
-        assert!(near.transition("eye_sensor", "invalid").is_err());
-        assert!(
-            panel
-                .confirmation
-                .actuators
-                .iter()
-                .any(|actuator| actuator.id == "eye_sensor")
-        );
+    fn bodies_with_an_eye_control_declare_its_two_poses() {
+        for firmware in ["xh2s-730", "xs20-330", "xt5-432"] {
+            let resolved = ResolvedConfiguration::bundled(firmware).unwrap();
+            let controls = resolved.reference.physical_controls.as_ref().unwrap();
+            let positions = controls["controls"]["eye_sensor"]["positions"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                positions
+                    .iter()
+                    .map(|pose| pose["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["away", "near"]
+            );
+            let options = crate::ladder_controls::ladders(&resolved).unwrap().unwrap();
+            let names = crate::ladder_controls::panel_names(&resolved).unwrap();
+            let nodes = Nodes {
+                adc: "adc".into(),
+                gpio: "gpio".into(),
+                power: ("spi".into(), 0),
+                rear_dial: None,
+                front_dial: None,
+                fn_dial: None,
+            };
+            let panel = compile(
+                &options,
+                &names,
+                &nodes,
+                &Idle {
+                    adc: &[4095; 15],
+                    register: &|_| Ok(0),
+                },
+                1_000_000_000,
+            )
+            .unwrap();
+            let switches = SwitchPanel::new(panel.wiring).unwrap();
+            assert_eq!(switches.positions()["eye_sensor"], "away");
+            let near = switches.transition("eye_sensor", "near").unwrap();
+            assert!(near.signals().unwrap().contains(&Signal::Proximity {
+                node: "0xff925000".into(),
+                address: 0x39,
+                sample: 1023,
+            }));
+            assert!(near.transition("eye_sensor", "invalid").is_err());
+            assert!(
+                panel
+                    .confirmation
+                    .actuators
+                    .iter()
+                    .any(|actuator| actuator.id == "eye_sensor")
+            );
+        }
     }
 
     #[test]
@@ -1141,7 +1182,10 @@ mod tests {
             .iter()
             .map(|i| i.id().to_owned())
             .collect();
-        assert_eq!(ids, ["rear_command_dial", "front_command_dial"]);
+        assert_eq!(
+            ids,
+            ["rear_command_dial", "front_command_dial", "lcd_touchscreen"]
+        );
     }
 
     #[test]
@@ -1261,8 +1305,9 @@ mod tests {
         );
     }
 
-    /// The X-S20's hand-arranged panel binds only inputs its session offers, so the desktop
-    /// window shows it instead of the default layout.
+    /// The X-S20's hand-arranged panel places every control that is not mechanical, but the
+    /// touch screen, and each one it binds outside the known unwired controls is an input its
+    /// session offers.
     #[test]
     fn xs20_body_panel_binds_session_inputs() {
         let resolved = ResolvedConfiguration::bundled("xs20-330").unwrap();
@@ -1322,12 +1367,81 @@ mod tests {
         for node in layout["layout"].as_array().unwrap() {
             bound(node, &mut ids);
         }
-        assert_eq!(ids.len(), 22);
-        let missing: Vec<_> = ids
+        assert_eq!(ids.len(), 25);
+        // The panel draws these disabled. The aperture ring is offered only once a session
+        // mounts a lens; the Bluetooth key has no located wiring.
+        let unwired = std::collections::BTreeSet::from(["aperture_ring", "bluetooth_button"]);
+        let missing: std::collections::BTreeSet<_> = ids
             .iter()
-            .filter(|id| !offered.contains(id.as_str()))
+            .map(String::as_str)
+            .filter(|id| !offered.contains(id))
             .collect();
-        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(missing, unwired);
+    }
+
+    #[test]
+    fn xs20_touch_screen_is_a_touch_input_on_its_panel_bus() {
+        let resolved = ResolvedConfiguration::bundled("xs20-330").unwrap();
+        let options = crate::ladder_controls::ladders(&resolved).unwrap().unwrap();
+        let names = crate::ladder_controls::panel_names(&resolved).unwrap();
+        assert_eq!(
+            names.touch_screen,
+            Some((
+                ("touch_screen".into(), "Touch screen".into()),
+                ("0xff926000".into(), 960, 640)
+            ))
+        );
+        let mut adc = vec![4095u16; 15];
+        for dial in &options.dials {
+            adc[dial.channel as usize] = dial.positions[0].sample;
+        }
+        let nodes = Nodes {
+            adc: "adc".into(),
+            gpio: "gpio".into(),
+            power: ("spi".into(), 2),
+            rear_dial: None,
+            front_dial: None,
+            fn_dial: None,
+        };
+        let idle = Idle {
+            adc: &adc,
+            register: &|_| Ok(0),
+        };
+        let panel = compile(&options, &names, &nodes, &idle, 1_000_000_000).unwrap();
+        let input = panel
+            .confirmation
+            .catalog
+            .iter()
+            .find(|input| input.id == "touch_screen")
+            .unwrap();
+        assert_eq!(
+            (
+                input.kind.as_str(),
+                input.supported,
+                input.width,
+                input.height
+            ),
+            ("touch", true, Some(960), Some(640))
+        );
+        assert!(
+            panel
+                .confirmation
+                .interfaces
+                .iter()
+                .any(|interface| matches!(
+                    interface,
+                    Interface::Touch { id, node, width: 960, height: 640, offsets: [0, 0] }
+                        if id == "touch_screen" && node == "0xff926000"
+                ))
+        );
+        // A body that wires no touch controller offers no touch input.
+        let other = ResolvedConfiguration::bundled("xh2s-730").unwrap();
+        assert!(
+            crate::ladder_controls::panel_names(&other)
+                .unwrap()
+                .touch_screen
+                .is_none()
+        );
     }
 
     #[test]

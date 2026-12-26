@@ -1289,6 +1289,8 @@ fn statistics_dma_uses_its_selected_latency_instead_of_the_scene_frame_period() 
 
 #[path = "tests/output_timing.rs"]
 mod output_timing;
+#[path = "tests/trace_symbols.rs"]
+mod trace_symbols;
 
 #[test]
 fn exr2_recipes_use_the_calibrated_gpu_without_a_run_profile() {
@@ -1500,6 +1502,32 @@ fn exr2_construction_connects_the_x100t_leaf_shutter_sensor() {
 }
 
 #[test]
+fn exr2_construction_connects_the_x30_register_record_sensor() {
+    let prepared = prepare("x30-103", &[]).unwrap();
+    let sensor = exr2::SENSOR_FRAMES;
+    assert_eq!(prepared.scene["sensors"][sensor]["pixels"], "rgb24");
+    let nodes = prepared.devices_value["nodes"].as_array().unwrap();
+    let kind = |kind: &str| {
+        nodes
+            .iter()
+            .find(|node| node["model"]["kind"] == kind)
+            .unwrap()
+    };
+    let input = &kind("image-input")["model"];
+    assert_eq!(input["options"]["command"], "packed_words");
+    assert_eq!(input["options"]["clock"]["source"]["kind"], "sensor");
+    assert_eq!(input["sensor"]["frames"], sensor);
+    assert_eq!(input["sensor"]["controls"]["kind"], "register-records");
+    // The readout timing and raster are the body's own declared capture facts.
+    assert_eq!(input["options"]["sensor_period_ticks"], 1_200_000);
+    assert_eq!(input["options"]["raw_dma_ticks"], 1000);
+    assert_eq!(input["sensor"]["options"]["width"], 4224);
+    assert_eq!(input["sensor"]["options"]["height"], 3132);
+    // Live view keeps its declared frame source: no radiometry is declared.
+    assert!(kind("external-frames")["model"]["radiometric"].is_null());
+}
+
+#[test]
 fn exr2_x_trans_bodies_declare_the_avc_codec() {
     let x70 = prepare("x70-110-rec", &[]).unwrap();
     for firmware in ["xe2-411", "xe2s-111"] {
@@ -1510,6 +1538,66 @@ fn exr2_x_trans_bodies_declare_the_avc_codec() {
             "{firmware}"
         );
     }
+}
+
+#[test]
+fn x20_constructs_the_still_chain_its_mode_dial_and_shutter_reach() {
+    // X20 1.03: a mode-dial change writes 0xfff63118 (PC 0x652688, the JPEG
+    // decoder's channel reset) and selecting Adv. reads 0xfff48000 (PC
+    // 0x65e4e4, the image combination block). The X20 and X30 share the
+    // processor and the 2/3-inch X-Trans II sensor, so they share the chain.
+    let x20 = prepare("x20-103", &[]).unwrap();
+    let nodes = x20.devices_value["nodes"].as_array().unwrap();
+    let serving = |address: u64| {
+        nodes
+            .iter()
+            .find(|node| {
+                node["windows"].as_array().unwrap().iter().any(|window| {
+                    let base = window["base"].as_u64().unwrap();
+                    base <= address && address < base + window["size"].as_u64().unwrap()
+                })
+            })
+            .unwrap_or_else(|| panic!("no X20 node serves {address:#x}"))
+    };
+    assert_eq!(serving(0xfff63118)["model"]["kind"], "jpeg-decoder");
+    assert_eq!(serving(0xfff48000)["model"]["kind"], "image-combination");
+    // Each chain node sits at its processor block and raises its interrupt.
+    let resolved = ResolvedConfiguration::bundled("x20-103").unwrap();
+    for (name, block_id) in [
+        ("image_scaler", "image-scaler"),
+        ("image_combination", "image-combination"),
+        ("prefilter", "prefilter"),
+        ("raw_statistics", "raw-statistics"),
+        ("still_processor", "still-processor-0"),
+        ("warp", "warp"),
+        ("jpeg_encoder", "jpeg-encoder"),
+        ("jpeg_decoder", "jpeg-decoder"),
+        ("avc_codec", "avc-codec-control"),
+    ] {
+        let block = resolved
+            .reference
+            .soc
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .unwrap();
+        let line = block
+            .interrupts
+            .iter()
+            .find(|interrupt| interrupt.output == "complete")
+            .unwrap()
+            .line;
+        assert_eq!(model(&x20, name)["irq"]["line"], line, "{name}");
+        assert_eq!(serving(block.base)["name"], name, "{name}");
+    }
+    assert_eq!(
+        model(&x20, "jpeg_encoder")["stream"],
+        model(&x20, "warp")["stream"]
+    );
+    assert_eq!(
+        model(&x20, "still_processor")["options"]["cfa"],
+        model(&x20, "peripheral_15_image_input")["options"]["cfa"]
+    );
 }
 
 #[test]
@@ -1759,14 +1847,14 @@ fn exr2_construction_keeps_a_declared_duplex_microphone_input() {
 }
 
 #[test]
-fn xe2s_still_raw_transfer_lasts_its_readout() {
-    // X-E2S kit 65: a single still's RAW, latched at its phase-0 edge,
-    // completed 13 ms after it. Stock enables the RAW interrupt about 10.8 ms
-    // after that edge, so a shorter transfer completes unseen.
+fn xe2s_raw_readout_is_timed_by_sensor_lines() {
+    // X-E2S kit 65 and cards 62/63: the RAW interrupt follows the input
+    // window's last line by three lines, at both the burst's and the single
+    // still's line period.
     let prepared = prepared(ResolvedConfiguration::bundled("xe2s-111").unwrap()).unwrap();
     assert_eq!(
-        model(&prepared, "peripheral_13_image_input")["options"]["raw_dma_ticks"],
-        153_600
+        model(&prepared, "peripheral_13_image_input")["options"]["clock"]["raw_delay_lines"],
+        3
     );
 }
 
@@ -1865,6 +1953,8 @@ fn cable_camera(wired: bool) -> Camera {
         quantum: 1000,
         #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
         xp5: None,
+        #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+        xp4_inputs: None,
     }
 }
 

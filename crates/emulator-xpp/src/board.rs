@@ -2,7 +2,7 @@
 //! The caller supplies checked wiring, assets, and physical contact inputs.
 use crate::{
     adc, blocks, boot, clocks, display, dram, encoder, face, flash, h264, i2c, imaging, keys, lens,
-    power, resets, sd, serial, shutter, statistics, sync, timer, touch_xt20,
+    power, pulse_pads, resets, sd, serial, shutter, statistics, stepper, sync, timer, touch_xt20,
 };
 use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator::board::{
@@ -106,7 +106,87 @@ pub enum Peer {
     },
     Frames {
         registers: Vec<(u8, u16)>,
+        /// GPIO output that selects this peer while it answers.
+        #[serde(default)]
+        select: Option<FrameSelect>,
+        /// Bytes per frame when not the default three (the X-H1 gauge sends four).
+        #[serde(default)]
+        frame_bytes: Option<u8>,
     },
+}
+/// GPIO output pad that selects a byte-frame serial peer.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameSelect {
+    pub port: usize,
+    pub pin: usize,
+    pub active_high: bool,
+}
+
+/// Construct the serial peer with its configured clock and chip select.
+fn serial_port(
+    base: u64,
+    peer: Peer,
+    pins: Option<fujimod_emulator_ip::socionext::gpio::SharedPins>,
+) -> Result<serial::DiscoveryPort, String> {
+    let mut clock = None;
+    let mut frame_select = None;
+    let mut status = Vec::new();
+    let peer = match peer {
+        Peer::None => serial::Peer::None,
+        Peer::Idle => serial::Peer::Idle,
+        Peer::Registers {
+            registers,
+            clock: c,
+            frames,
+            status: s,
+        } => {
+            clock = c;
+            status = s;
+            let mut values = vec![0; serial::PEER_REGISTERS];
+            for (register, value) in registers {
+                *values
+                    .get_mut(usize::from(register))
+                    .ok_or("X-Processor Pro serial peer register out of range")? = value;
+            }
+            match frames {
+                Some(frames) => serial::Peer::RegistersAndFrames {
+                    registers: values,
+                    frames: frames.into_iter().collect(),
+                },
+                None => serial::Peer::Registers(values),
+            }
+        }
+        Peer::Frames {
+            registers,
+            select,
+            frame_bytes,
+        } => {
+            frame_select = select;
+            let registers = registers.into_iter().collect();
+            match frame_bytes {
+                None => serial::Peer::Frames(registers),
+                Some(bytes) => serial::Peer::FramesOf {
+                    registers,
+                    bytes: usize::from(bytes),
+                },
+            }
+        }
+    };
+    let mut port = serial::DiscoveryPort::attached(base, peer)?;
+    if let Some(select) = frame_select {
+        port = port.with_select(
+            pins.ok_or("The serial select follows the GPIO bank")?,
+            select.port,
+            0,
+            select.pin,
+            select.active_high,
+        )?;
+    }
+    if let Some(clock) = clock {
+        port = port.with_clock(clock)?;
+    }
+    port.with_status(status)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -265,6 +345,17 @@ pub enum Model {
     Timer {
         base: u64,
         routes: Vec<(usize, usize)>,
+        /// Channels counting a stepper motor's encoder, with their edge rule.
+        #[serde(default)]
+        inputs: Vec<(usize, timer::InputRule)>,
+        /// Channels whose pulse output reaches a pad.
+        #[serde(default)]
+        outputs: Vec<usize>,
+    },
+    /// GPIO pads following timer pulse outputs: channel, bank, pin, line.
+    /// Follows the timer, GPIO and reset-gate nodes.
+    PulsePads {
+        outputs: Vec<(usize, usize, usize, usize)>,
     },
     /// A disabled capture bank with no active transmit or capture engine.
     InputCapture {
@@ -455,6 +546,19 @@ pub enum Model {
         drive_ticks: u64,
         poll_ticks: u64,
     },
+    /// In-body stabilizer controller on a second serial port. It shares the
+    /// lens's word-frame and read-session link, but has no information page
+    /// or contact levels and its ready pad belongs to another interrupt line.
+    Stabilizer {
+        port: u64,
+        replies: Vec<(u32, u16)>,
+        power: (usize, usize, usize),
+        ready: (usize, usize),
+        line: usize,
+        ready_ticks: u64,
+        release_ticks: u64,
+        poll_ticks: u64,
+    },
     /// LZ decompressor (no OSD plane codec, as on the XP4 board).
     Decompressor {
         base: u64,
@@ -464,6 +568,21 @@ pub enum Model {
     Renderer {
         base: u64,
         irq: u32,
+    },
+    /// Stepper-motor driver on its serial port; follows the GPIO and reset-gate nodes.
+    Stepper {
+        port: u64,
+        step_ticks: u64,
+        motors: Vec<StepperMotor>,
+        /// Chip-select bits of the driver when it shares its port.
+        #[serde(default)]
+        select: Option<u32>,
+        /// The port's other peer, behind the chip select.
+        #[serde(default)]
+        peer: Option<Peer>,
+        /// A motor's two-phase encoder; follows the timer node.
+        #[serde(default)]
+        encoder: Option<StepperEncoder>,
     },
     /// Shutter motor and sensors on the GPIO banks; follows the GPIO node.
     Shutter {
@@ -621,6 +740,27 @@ impl pl330::Source for Source {
         self.0.store(address, bytes)
     }
 }
+/// One motor of a stepper-motor driver node.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepperMotor {
+    command: u16,
+    #[serde(default)]
+    step_counter: Option<(usize, u64)>,
+    #[serde(default)]
+    busy: Option<(usize, usize, usize)>,
+    #[serde(default)]
+    sensor: Option<(usize, usize, usize, u64)>,
+    #[serde(default)]
+    home: Option<(usize, usize, usize, i64, i64)>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepperEncoder {
+    motor: usize,
+    phases: [(usize, usize); 2],
+    steps_per_edge: u64,
+}
 struct Timers {
     base: u64,
     model: timer::TickTimers,
@@ -630,7 +770,8 @@ struct Timers {
     // A pulse the interrupt controller would ignore is not a deadline.
     // X-Pro2 5.11 leaves channel 13's line level-triggered and disabled, and
     // that channel reloads every 12 ticks; delivering those pulses stalls
-    // guest time. The count still advances when the channel is read.
+    // guest time. The count still advances when the channel is read. A pulse
+    // output is never quiet: its pad follows every expiry.
     quiet: [bool; 16],
 }
 impl Timers {
@@ -719,7 +860,8 @@ impl Device for Timers {
                 cx.set_irq(irq as u32, false);
             }
             if self.model.next_of(channel).is_some() {
-                self.quiet[channel] = cx.irq_drive_is_quiet(irq as u32);
+                self.quiet[channel] =
+                    !self.model.drives_pad(channel) && cx.irq_drive_is_quiet(irq as u32);
             } else {
                 self.quiet[channel] = false;
             }
@@ -744,7 +886,7 @@ impl Device for Timers {
             if self.model.next_of(channel).is_none() {
                 continue;
             }
-            let quiet = quiet(irq as u32);
+            let quiet = !self.model.drives_pad(channel) && quiet(irq as u32);
             if quiet != self.quiet[channel] {
                 if self.quiet[channel] {
                     self.model.catch_up(channel, now);
@@ -797,7 +939,9 @@ impl Device for Timers {
         saved: &fujimod_emulator_devices::checkpoint::Checkpoint,
     ) -> Result<(), String> {
         self.validate_checkpoint(saved)?;
-        (self.model, self.scheduled) = saved.decode(self.name())?;
+        let (model, scheduled) = saved.decode(self.name())?;
+        self.model.adopt(model)?;
+        self.scheduled = scheduled;
         self.quiet = [false; 16];
         Ok(())
     }
@@ -857,14 +1001,21 @@ pub fn build_at_epoch(
     // reset/gate lines for SD and the lens, the lens link for the PL330.
     let mut pins = None;
     let mut gates: Option<(Vec<resets::ResetPulses>, resets::ExternalLines)> = None;
-    let lens_link = spec
+    // The tick timer's encoder-input connection, for a stepper's encoder.
+    let mut counter_inputs = None;
+    // The tick timer's pulse outputs, for pads that follow them.
+    let mut pulse_outputs = None;
+    // Both lens-style ports need a PL330 source for their transmit and
+    // receive registers; each port owns its own link state.
+    let lens_links = spec
         .nodes
         .iter()
-        .find_map(|n| match n.model {
-            Model::Lens { port, .. } => Some(lens::LensLink::new(port)),
+        .filter_map(|n| match n.model {
+            Model::Lens { port, .. } | Model::Stabilizer { port, .. } => Some(port),
             _ => None,
         })
-        .transpose()?;
+        .map(|port| Ok((port, lens::LensLink::new(port)?)))
+        .collect::<Result<BTreeMap<u64, _>, String>>()?;
     // The audio block's words are also a read-only PL330 source, so the movie
     // channel's DMALDP from 0xfff1b020 reads zeros instead of refusing.
     let audio_words = spec
@@ -1133,16 +1284,34 @@ pub fn build_at_epoch(
                 }
                 devices.register(base, 0x1000, Box::new(model))?
             }
-            Model::Timer { base, routes } => devices.register(
+            Model::Timer {
                 base,
-                timer::WINDOW.into(),
-                Box::new(Timers {
+                routes,
+                inputs,
+                outputs,
+            } => {
+                let model = timer::TickTimers::new(&routes)?
+                    .with_inputs(&inputs)?
+                    .with_outputs(&outputs)?;
+                if !inputs.is_empty() {
+                    counter_inputs = Some(model.counter_inputs());
+                }
+                let published = (!outputs.is_empty()).then(|| model.pulse_outputs());
+                let id = devices.register(
                     base,
-                    model: timer::TickTimers::new(&routes)?,
-                    scheduled: None,
-                    quiet: [false; 16],
-                }),
-            )?,
+                    timer::WINDOW.into(),
+                    Box::new(Timers {
+                        base,
+                        model,
+                        scheduled: None,
+                        quiet: [false; 16],
+                    }),
+                )?;
+                if let Some(published) = published {
+                    pulse_outputs = Some((published, id));
+                }
+                id
+            }
             Model::InputCapture { base, channels } => {
                 use fujimod_emulator_ip::socionext::input_capture::{Bank, WINDOW};
                 devices.register(base, WINDOW, Box::new(Bank::new(base, channels)?))?
@@ -1153,43 +1322,7 @@ pub fn build_at_epoch(
                 Box::new(serial::ConfigurationPort::new(base)?),
             )?,
             Model::SerialPort { base, peer } => {
-                let mut clock = None;
-                let mut status = Vec::new();
-                let peer = match peer {
-                    Peer::None => serial::Peer::None,
-                    Peer::Idle => serial::Peer::Idle,
-                    Peer::Registers {
-                        registers,
-                        clock: c,
-                        frames,
-                        status: s,
-                    } => {
-                        clock = c;
-                        status = s;
-                        let mut values = vec![0; serial::PEER_REGISTERS];
-                        for (register, value) in registers {
-                            *values
-                                .get_mut(usize::from(register))
-                                .ok_or("X-Processor Pro serial peer register out of range")? =
-                                value;
-                        }
-                        match frames {
-                            Some(frames) => serial::Peer::RegistersAndFrames {
-                                registers: values,
-                                frames: frames.into_iter().collect(),
-                            },
-                            None => serial::Peer::Registers(values),
-                        }
-                    }
-                    Peer::Frames { registers } => {
-                        serial::Peer::Frames(registers.into_iter().collect())
-                    }
-                };
-                let mut port = serial::DiscoveryPort::attached(base, peer)?;
-                if let Some(clock) = clock {
-                    port = port.with_clock(clock)?;
-                }
-                port = port.with_status(status)?;
+                let port = serial_port(base, peer, pins.clone())?;
                 devices.register(base, serial::REGISTERS, Box::new(port))?
             }
             Model::Adc {
@@ -1249,6 +1382,9 @@ pub fn build_at_epoch(
                 }
                 if base == blocks::MOVIE_OUTPUT_BASE {
                     model = model.with_movie_output(blocks::MOVIE_OUTPUT)?;
+                }
+                if base == blocks::MERGE_BASE {
+                    model = model.with_merge()?;
                 }
                 if let Some(work) = work {
                     let film = color.is_some();
@@ -1732,7 +1868,7 @@ pub fn build_at_epoch(
             } => {
                 let (_, lines) = gates.as_ref().ok_or("The lens follows the reset gates")?;
                 let model = lens::LensPort::new(
-                    lens_link.as_ref().ok_or("Missing lens link")?,
+                    lens_links.get(&port).ok_or("Missing lens link")?,
                     lens::Profile {
                         page,
                         replies: replies.into_iter().collect(),
@@ -1755,6 +1891,144 @@ pub fn build_at_epoch(
                 )?
                 .starting_after(start)?;
                 devices.register(port, serial::REGISTERS, Box::new(model))?
+            }
+            Model::Stabilizer {
+                port,
+                replies,
+                power,
+                ready,
+                line,
+                ready_ticks,
+                release_ticks,
+                poll_ticks,
+            } => {
+                let (_, lines) = gates
+                    .as_ref()
+                    .ok_or("The stabilizer follows the reset gates")?;
+                let model = lens::LensPort::new(
+                    lens_links.get(&port).ok_or("Missing stabilizer link")?,
+                    lens::Profile {
+                        // A read session answers header 0xffff (no pages), so
+                        // the information page is never used.
+                        page: vec![0],
+                        replies: replies.into_iter().collect(),
+                    },
+                    lens::Timing {
+                        ready: ready_ticks,
+                        release: release_ticks,
+                        drive: ready_ticks,
+                        poll: poll_ticks,
+                    },
+                    lens::Wiring {
+                        base: port,
+                        power,
+                        ready,
+                        line,
+                        contacts: Vec::new(),
+                    },
+                    pins.clone().ok_or("The stabilizer follows the GPIO bank")?,
+                    lines.clone(),
+                )?;
+                devices.register(port, serial::REGISTERS, Box::new(model))?
+            }
+            Model::Stepper {
+                port,
+                step_ticks,
+                motors,
+                select,
+                peer,
+                encoder,
+            } => {
+                let (_, lines) = gates
+                    .as_ref()
+                    .ok_or("The stepper driver follows the reset gates")?;
+                let pad =
+                    |(bank, pin, line): (usize, usize, usize)| stepper::Pad { bank, pin, line };
+                let mut model = stepper::StepperPort::new(
+                    stepper::Wiring {
+                        base: port,
+                        motors: motors
+                            .iter()
+                            .map(|m| stepper::Motor {
+                                command: m.command,
+                                busy: m.busy.map(pad),
+                                sensor: m.sensor.map(|(b, p, l, n)| (pad((b, p, l)), n)),
+                                home: m.home.map(|(b, p, l, rise, fall)| crate::stepper::Home {
+                                    pad: pad((b, p, l)),
+                                    rise,
+                                    fall,
+                                }),
+                            })
+                            .collect(),
+                    },
+                    stepper::Timing { step: step_ticks },
+                    pins.clone()
+                        .ok_or("The stepper driver follows the GPIO bank")?,
+                    lines.clone(),
+                )?;
+                for (index, motor) in motors.iter().enumerate() {
+                    if let Some((channel, steps_per_pulse)) = motor.step_counter {
+                        model = model.with_step_counter(
+                            index,
+                            channel,
+                            steps_per_pulse,
+                            counter_inputs
+                                .clone()
+                                .ok_or("The step counter needs a timer input")?,
+                        )?;
+                    }
+                }
+                let model = match encoder {
+                    Some(e) => model.with_encoder(
+                        e.motor,
+                        stepper::Encoder {
+                            phases: e.phases,
+                            steps_per_edge: e.steps_per_edge,
+                        },
+                        counter_inputs
+                            .clone()
+                            .ok_or("The stepper encoder follows the timer's encoder inputs")?,
+                    )?,
+                    None => model,
+                };
+                let model = match (select, peer) {
+                    (Some(select), peer) => model.sharing(
+                        serial_port(port, peer.unwrap_or(Peer::None), pins.clone())?,
+                        select,
+                    )?,
+                    (None, None) => model,
+                    (None, Some(_)) => {
+                        return Err(
+                            "A stepper driver shares its port only behind a chip select".into()
+                        );
+                    }
+                };
+                devices.register(port, serial::REGISTERS, Box::new(model))?
+            }
+            Model::PulsePads { outputs } => {
+                let (timer_outputs, timer) = pulse_outputs
+                    .clone()
+                    .ok_or("Timer pulse pads follow the timer's pulse outputs")?;
+                let (_, lines) = gates
+                    .as_ref()
+                    .ok_or("Timer pulse pads follow the reset gates")?;
+                let model = pulse_pads::PulsePads::new(
+                    outputs
+                        .into_iter()
+                        .map(|(channel, bank, pin, line)| {
+                            (channel, stepper::Pad { bank, pin, line })
+                        })
+                        .collect(),
+                    timer_outputs.clone(),
+                    pins.clone()
+                        .ok_or("Timer pulse pads follow the GPIO bank")?,
+                    lines.clone(),
+                )?;
+                // The pads read the timer's schedule, so a timer access
+                // refreshes their deadline.
+                let id = devices.attach(Box::new(model));
+                devices.depend_on(id, vec![timer])?;
+                id
             }
             Model::Decompressor { base, irq } => devices.register(
                 base,
@@ -1870,8 +2144,8 @@ pub fn build_at_epoch(
                     )?));
                 }
                 sources.extend(
-                    lens_link
-                        .iter()
+                    lens_links
+                        .values()
                         .map(|link| Arc::new(link.clone()) as Arc<dyn pl330::Source>),
                 );
                 let capture_node = if let Some(declared) = &capture {
@@ -2511,6 +2785,32 @@ mod tests {
         timers.advance(&mut host.cx());
         assert!(timers.scheduled.is_some_and(|at| at > expiry));
         assert_eq!(timers.next_deadline(expiry), timers.scheduled);
+    }
+
+    #[test]
+    fn an_ignored_pulse_stays_a_deadline_while_it_drives_a_pad() {
+        use fujimod_emulator_devices::test_host::{TestHost, write};
+        let base = 0xfff30000;
+        let deadline = |outputs: &[usize]| {
+            let mut timers = Timers {
+                base,
+                model: timer::TickTimers::new(&[(13, 61)])
+                    .unwrap()
+                    .with_outputs(outputs)
+                    .unwrap(),
+                scheduled: None,
+                quiet: [false; 16],
+            };
+            let mut host = TestHost::new();
+            write(&mut timers, &mut host, base + 0x1d0, 11);
+            write(&mut timers, &mut host, base + 0x1d4, 11);
+            write(&mut timers, &mut host, base, 0xdfff_2000);
+            // The guest leaves the channel's line disabled.
+            timers.interrupt_controller_accessed(0, &|_| true);
+            timers.next_deadline(0)
+        };
+        assert_eq!(deadline(&[]), None);
+        assert_eq!(deadline(&[13]), Some(12));
     }
 
     #[test]

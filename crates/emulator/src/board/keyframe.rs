@@ -125,6 +125,7 @@ impl State {
             host_pause: _,
             clock_limit: _,
             power_off,
+            xip_epochs: _,
             memory: _,
             bus: _,
             timeline,
@@ -189,9 +190,11 @@ impl State {
             // Host-only diagnostics; not part of a keyframe.
             run_timing: _,
             access_histogram: _,
+            mmio_callback_counts: _,
             store_observer: _,
             callback_service_time: _,
             domain: _,
+            scanout_demand: _,
         } = self;
         Saved {
             execution_policy: *execution_policy,

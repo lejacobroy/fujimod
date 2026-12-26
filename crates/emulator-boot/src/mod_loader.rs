@@ -157,12 +157,26 @@ fn read_word(machine: &dyn Machine, address: u64) -> Result<u32, String> {
     Ok(u32::from_le_bytes(word))
 }
 
+/// When the stock code holding a hook site arrives, from the manifest word's `phase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// In place from the start. Also a word that declares no phase.
+    Startup,
+    /// In a unit the guest loads once, later.
+    Main,
+    /// In a unit the guest may load again at any time.
+    Overlays,
+}
+
 #[derive(Debug)]
 struct Word {
     address: u64,
     old: u32,
     new: u32,
     name: String,
+    phase: Phase,
+    /// The one late load of a `Main` site has been seen.
+    loaded: bool,
 }
 
 /// One built mod: its manifest, the checked plan taken from it and the payload bytes.
@@ -179,6 +193,11 @@ pub struct Loaded {
     pending: bool,
     /// (core, SCTLR_EL1.M) as read when the words attached.
     mmu: Vec<(usize, bool)>,
+    /// Hook sites written back after the load their phase declares.
+    installed_on_load: u64,
+    /// Hook sites written back after the guest restored their stock word with no such load to
+    /// explain it: a loader that does not write the hook again would lose it.
+    reapplied: u64,
     aarch64: bool,
 }
 
@@ -334,6 +353,17 @@ impl Loaded {
                 old,
                 new,
                 name: word["name"].as_str().unwrap_or("").to_owned(),
+                phase: match word.get("phase").map(Value::as_str) {
+                    None | Some(Some("startup")) => Phase::Startup,
+                    Some(Some("main")) => Phase::Main,
+                    Some(Some("overlays")) => Phase::Overlays,
+                    _ => {
+                        return Err(format!(
+                            "mod word {address:#x}: phase must be startup, main or overlays"
+                        ));
+                    }
+                },
+                loaded: false,
             });
         }
         if words.is_empty() {
@@ -360,6 +390,8 @@ impl Loaded {
             placed: false,
             pending: true,
             mmu: Vec::new(),
+            installed_on_load: 0,
+            reapplied: 0,
             aarch64,
         })
     }
@@ -436,12 +468,17 @@ impl Loaded {
     /// Between run slices: once the ready flag holds, check and attach the hook words once. A
     /// failed check or word write refuses the whole attach and leaves every word at its stock
     /// value (words already written are restored). The payload placed earlier stays in guest RAM
-    /// on refusal: the caller ends the run on the error.
+    /// on refusal: the caller ends the run on the error. After the attach, a site the guest has
+    /// restored to its stock word is written back to the hook at the same boundary (see
+    /// `reapply`).
     pub fn attach_if_ready(&mut self, machine: &dyn Machine, now: u64) -> Result<(), String> {
         if !self.placed {
             return Err("mod is not placed".into());
         }
-        if !self.pending || read_word(machine, self.ready.0)? != self.ready.1 {
+        if !self.pending {
+            return self.reapply(machine, now);
+        }
+        if read_word(machine, self.ready.0)? != self.ready.1 {
             return Ok(());
         }
         for (address, size, digest) in &self.immutable {
@@ -496,6 +533,44 @@ impl Loaded {
         }
         self.mmu = mmu;
         self.pending = false;
+        Ok(())
+    }
+
+    // A site the guest restored to its stock word after the attach (a code unit copied over the
+    // hooks) gets its hook back. The word's phase says whether such a load was expected: a
+    // `main` unit arrives once, an `overlays` unit any number of times, and a `startup` site
+    // never. Any other value there means the guest wrote something this mod does not know, so
+    // the run stops, as a mismatch at attach does.
+    fn reapply(&mut self, machine: &dyn Machine, now: u64) -> Result<(), String> {
+        for word in &mut self.words {
+            let held = read_word(machine, word.address)?;
+            if held == word.new {
+                continue;
+            }
+            if held != word.old {
+                return Err(format!(
+                    "mod site {:#x} holds {held:#010x} after attach, expected stock {:#010x} or hook {:#010x}",
+                    word.address, word.old, word.new
+                ));
+            }
+            machine.write(word.address, &word.new.to_le_bytes())?;
+            let expected = match word.phase {
+                Phase::Startup => false,
+                Phase::Main => !std::mem::replace(&mut word.loaded, true),
+                Phase::Overlays => true,
+            };
+            let why = if expected {
+                self.installed_on_load += 1;
+                "installed on load"
+            } else {
+                self.reapplied += 1;
+                "stock restored by the guest"
+            };
+            eprintln!(
+                "FUJIMOD mod re-attached at {now}: {:#x} {:#010x} -> {:#010x} {} ({why})",
+                word.address, word.old, word.new, word.name
+            );
+        }
         Ok(())
     }
 
@@ -603,6 +678,8 @@ impl Loaded {
             "placed": self.placed,
             "attached": self.attached(),
             "mmu": self.mmu.iter().map(|(core, on)| (format!("core{core}"), json!(on))).collect::<serde_json::Map<_, _>>(),
+            "installed_on_load": self.installed_on_load,
+            "reapplied": self.reapplied,
             "ready_flag": flag,
             "counters": counters,
         })
@@ -814,12 +891,70 @@ mod tests {
         assert!(m.attached());
         assert_eq!(machine.get(SITE, 4), NEW.to_le_bytes());
         assert_eq!(machine.get(SECOND, 4), NEW.to_le_bytes());
-        // A second call neither checks nor writes again.
-        machine.set(SITE, &0u32.to_le_bytes());
+        // Once attached, a site the guest restores to stock gets its hook back, and is counted.
+        machine.set(SITE, &OLD.to_le_bytes());
         m.attach_if_ready(&machine, 3).unwrap();
-        assert_eq!(machine.get(SITE, 4), 0u32.to_le_bytes());
+        assert_eq!(machine.get(SITE, 4), NEW.to_le_bytes());
+        assert_eq!(m.report(&machine)["reapplied"], 1);
+        // A value the mod does not know at a hook site stops the run.
+        machine.set(SITE, &0u32.to_le_bytes());
+        assert!(
+            m.attach_if_ready(&machine, 4)
+                .unwrap_err()
+                .contains("holds")
+        );
+        machine.set(SITE, &NEW.to_le_bytes());
         let report = m.report(&machine);
         assert_eq!(report["attached"], true);
         assert_eq!(report["mmu"]["core0"], false);
+    }
+
+    #[test]
+    fn a_stock_restore_is_written_back_at_the_next_boundary() {
+        let (mut m, machine) = placed(None);
+        m.attach_if_ready(&machine, 1).unwrap();
+        // The guest copies its stock words back over both hook sites in one unit copy.
+        for site in [SITE, SECOND] {
+            machine.set(site, &OLD.to_le_bytes());
+        }
+        m.attach_if_ready(&machine, 2).unwrap();
+        assert_eq!(machine.get(SITE, 4), NEW.to_le_bytes());
+        assert_eq!(machine.get(SECOND, 4), NEW.to_le_bytes());
+        assert_eq!(m.report(&machine)["reapplied"], 2);
+        // A boundary with nothing restored writes nothing and counts nothing.
+        m.attach_if_ready(&machine, 3).unwrap();
+        assert_eq!(m.report(&machine)["reapplied"], 2);
+    }
+
+    #[test]
+    fn a_late_load_is_counted_apart_from_a_lost_hook() {
+        let mut value = manifest();
+        value["words"][0]["phase"] = json!("main");
+        value["words"][1]["phase"] = json!("overlays");
+        let machine = Mock::default();
+        for site in [SITE, SECOND] {
+            machine.set(site, &OLD.to_le_bytes());
+        }
+        let mut m = build(value).unwrap();
+        m.place(&machine, &[], &[]).unwrap();
+        machine.set(READY, &1u32.to_le_bytes());
+        m.attach_if_ready(&machine, 1).unwrap();
+        // Both units arrive, then the overlay unit is loaded again.
+        for (now, sites) in [(2, &[SITE, SECOND][..]), (3, &[SECOND][..])] {
+            for &site in sites {
+                machine.set(site, &OLD.to_le_bytes());
+            }
+            m.attach_if_ready(&machine, now).unwrap();
+        }
+        let report = m.report(&machine);
+        assert_eq!(report["installed_on_load"], 3);
+        assert_eq!(report["reapplied"], 0);
+        // A main unit is loaded once: a second restore is a lost hook.
+        machine.set(SITE, &OLD.to_le_bytes());
+        m.attach_if_ready(&machine, 4).unwrap();
+        assert_eq!(m.report(&machine)["reapplied"], 1);
+        let mut unknown = manifest();
+        unknown["words"][0]["phase"] = json!("late");
+        assert!(build(unknown).unwrap_err().contains("phase"));
     }
 }

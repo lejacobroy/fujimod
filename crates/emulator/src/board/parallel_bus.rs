@@ -10,8 +10,10 @@ use fujimod_emulator_cpu::{
 };
 use fujimod_emulator_cpu_unicorn::memory::{ExclusiveWindow, SharedMemory};
 use fujimod_emulator_devices::{
-    Cx, Device, Host, PostedWrite, Record, gic::InterruptController, graph::Mapping,
-    graphics::scanout::Frame,
+    BusView, Cx, Device, Host, PostedWrite, Record,
+    gic::InterruptController,
+    graph::Mapping,
+    graphics::scanout::{Frame, ScanoutDemand},
 };
 use std::collections::HashMap;
 /// Worker-device locks spin briefly before parking (parking_lot).
@@ -87,12 +89,15 @@ pub(super) struct Route {
     pub(super) mapping: Mapping,
     pub(super) id: usize,
     pub(super) target: Arc<DeviceLock<WorkerDevice>>,
+    pub(super) bus_view: Option<BusView>,
 }
 #[derive(Default)]
 pub(super) struct WindowServices {
     current: RwLock<Option<Window>>,
     /// The board's host scene, for the imaging models a window serves.
     host_scene: RwLock<Option<fujimod_emulator_devices::HostSceneSlot>>,
+    /// Host picture demand shared with the board's own host.
+    demand: ScanoutDemand,
     gic: OnceLock<SharedGic>,
     processor_memory: OnceLock<SharedMemory>,
     clocked_poll_core: AtomicUsize,
@@ -106,10 +111,12 @@ struct Window {
     previous_writes: usize,
     earliest: Vec<AtomicU64>,
     dma_pending: Vec<AtomicBool>,
+    dma_poll_stop: AtomicBool,
     device_epochs: Arc<[AtomicU32]>,
     gic: Option<SharedGic>,
     mprofile: Vec<Option<Arc<Inputs>>>,
     host_scene: Option<fujimod_emulator_devices::HostSceneSlot>,
+    demand: ScanoutDemand,
 }
 
 const DMA_PAGE_BYTES: u64 = 4096;
@@ -174,6 +181,13 @@ fn overlay_write(address: u64, end: u64, out: &mut [u8], target: u64, bytes: &[u
     }
 }
 impl WindowServices {
+    pub(super) fn with_demand(demand: ScanoutDemand) -> Self {
+        Self {
+            demand,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn set_host_scene(&self, scene: fujimod_emulator_devices::HostSceneSlot) {
         *self.host_scene.write().unwrap() = Some(scene);
     }
@@ -248,6 +262,7 @@ impl WindowServices {
             previous_writes: count,
             earliest: (0..devices).map(|_| AtomicU64::new(u64::MAX)).collect(),
             dma_pending: (0..devices).map(|_| AtomicBool::new(false)).collect(),
+            dma_poll_stop: AtomicBool::new(false),
             device_epochs,
             gic: self.gic.get().cloned(),
             mprofile: processors
@@ -255,6 +270,7 @@ impl WindowServices {
                 .map(|profile| profile.as_ref().map(|_| Arc::default()))
                 .collect(),
             host_scene: self.host_scene.read().unwrap().clone(),
+            demand: self.demand.clone(),
         };
         for event in events {
             if let Target::DeviceEvent(device) = event.target {
@@ -300,6 +316,14 @@ impl WindowServices {
             })
             .collect();
         (previous_writes, effects.flatten().collect())
+    }
+
+    pub(super) fn has_dma_poll_stop(&self) -> bool {
+        self.current
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|w| w.dma_poll_stop.load(Ordering::Acquire))
     }
 }
 
@@ -435,6 +459,7 @@ impl SharedMmio for Port {
         let address = self.base.checked_add(offset)?;
         let window = self.services.current.read().unwrap();
         self.access_device(window.as_ref()?, tick, address, size, value)
+            .map(|result| result.map(|(word, _)| word))
     }
 
     fn project_read(&self, tick: u64, offset: u64, size: u32) -> Option<ProjectedDeviceRead> {
@@ -500,7 +525,6 @@ impl Port {
             return Some(result);
         }
         self.access_device(window, tick, address, size, value)
-            .map(|result| result.map(|word| (word, false)))
     }
 
     fn access_device(
@@ -510,7 +534,7 @@ impl Port {
         address: u64,
         size: u32,
         value: Option<u64>,
-    ) -> Option<Result<u64, String>> {
+    ) -> Option<Result<(u64, bool), String>> {
         let end = address.checked_add(u64::from(size))?;
         let route = self
             .routes
@@ -539,7 +563,7 @@ impl Port {
                 window,
                 effects: Vec::new(),
             };
-            let mut cx = Cx::new(&mut host, self.core, 0, route.id);
+            let mut cx = Cx::new(&mut host, self.core, 0, route.id).with_bus_view(route.bus_view);
             model.event(&mut cx, token);
             let result = access_outcome(&mut cx);
             let posted = cx.take_posted_writes();
@@ -558,7 +582,11 @@ impl Port {
         if value.is_none()
             && let Some(word) = model.read_without_advance(address, size as u8, tick)
         {
-            return Some(Ok(word & mask));
+            let stop = window.dma_pending[route.id].load(Ordering::Acquire);
+            if stop {
+                window.dma_poll_stop.store(true, Ordering::Release);
+            }
+            return Some(Ok((word & mask, stop)));
         }
         if let Some(epoch) = window.device_epochs.get(route.id) {
             epoch.fetch_add(1, Ordering::Release);
@@ -568,7 +596,7 @@ impl Port {
             window,
             effects: Vec::new(),
         };
-        let mut cx = Cx::new(&mut host, self.core, 0, route.id);
+        let mut cx = Cx::new(&mut host, self.core, 0, route.id).with_bus_view(route.bus_view);
         // Settle the accessed model at its accessor's tick. The barrier
         // still advances board time and delivers effects to other models.
         model.advance(&mut cx);
@@ -596,7 +624,11 @@ impl Port {
                 if value.is_some() { "write" } else { "read" },
             )));
         }
-        Some(Ok(result))
+        let stop = value.is_none() && window.dma_pending[route.id].load(Ordering::Acquire);
+        if stop {
+            window.dma_poll_stop.store(true, Ordering::Release);
+        }
+        Some(Ok((result, stop)))
     }
 }
 
@@ -756,6 +788,12 @@ impl Host for AccessHost<'_> {
     fn scanout(&mut self, frame: Frame) -> Result<(), String> {
         self.effects.push(Effect::Frame(frame));
         Ok(())
+    }
+    fn scanout_requested(&self, output: usize) -> bool {
+        self.window.demand.requested(output)
+    }
+    fn clear_scanout_request(&mut self, output: usize) {
+        self.window.demand.clear(output);
     }
     fn output_status(&mut self, output: usize, status: serde_json::Value) -> Result<(), String> {
         self.effects.push(Effect::Output(output, status));

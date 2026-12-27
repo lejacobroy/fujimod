@@ -35,7 +35,7 @@ impl Run for RunHost {
     fn frames(
         &mut self,
     ) -> Result<Vec<fujimod_emulator_devices::graphics::scanout::Frame>, String> {
-        Ok(self.take_frames())
+        Ok(self.live_frames())
     }
     fn finish(self) -> Result<serde_json::Value, String> {
         RunHost::finish(self, Ok(()))
@@ -55,6 +55,13 @@ pub struct Live {
     patches: fujimod_emulator_boot::patch::Schedule,
     patches_from: u64,
     next_patch: Option<u64>,
+    reopen: Option<
+        Box<
+            dyn FnMut(
+                &fujimod_emulator_boot::Camera,
+            ) -> Result<fujimod_emulator_boot::Camera, String>,
+        >,
+    >,
 }
 
 impl Live {
@@ -70,7 +77,21 @@ impl Live {
             patches: fujimod_emulator_boot::patch::Schedule::default(),
             patches_from,
             next_patch: None,
+            reopen: None,
         }
+    }
+
+    /// Supply a cold-restart factory so the window can power-cycle the camera
+    /// in place after the firmware cuts power, preserving NOR flash and SD card media.
+    pub fn with_power_cycle(
+        mut self,
+        reopen: impl FnMut(
+            &fujimod_emulator_boot::Camera,
+        ) -> Result<fujimod_emulator_boot::Camera, String>
+        + 'static,
+    ) -> Self {
+        self.reopen = Some(Box::new(reopen));
+        self
     }
 
     /// Apply `patches` while the window runs, their times counted from now.
@@ -145,7 +166,8 @@ impl Run for Live {
         self.camera.ticks_per_second
     }
     fn step(&mut self) -> Result<(), String> {
-        // About one LCD frame of guest time per slice keeps the window responsive.
+        // About one LCD frame of guest time per slice keeps the window responsive
+        // and prevents quick press+release pairs from collapsing into one slice.
         self.run_for(self.camera.ticks_per_second / 60)
     }
     fn settle(&mut self) -> Result<(), String> {
@@ -161,19 +183,46 @@ impl Run for Live {
         if self.camera.session.powered_off() {
             return Ok(Vec::new());
         }
+        self.camera.session.board.request_scanouts();
         // The wiring is located once the firmware has loaded its configuration.
         if self.camera.session.controls.is_none() {
-            let connected = fujimod_emulator_controls::connect(
+            match fujimod_emulator_controls::connect(
                 &mut self.camera.session,
                 &self.selection,
                 self.camera.ticks_per_second,
-            );
-            if let Ok(problems) = connected {
-                log_controls(&self.camera.session, &problems);
+            ) {
+                Ok(problems) => log_controls(&self.camera.session, &problems),
+                Err(error) => {
+                    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                    if let Ok(mut guard) = LAST.lock()
+                        && guard.as_deref() != Some(error.as_str())
+                    {
+                        eprintln!("[emulator-gui] controls unavailable: {error}");
+                        *guard = Some(error);
+                    }
+                }
             }
         }
         fujimod_emulator_boot::lcd_frames(&mut self.camera.session)
     }
+    fn has_xp4_power_switch(&self) -> bool {
+        self.camera.xp4_inputs().is_some()
+    }
+    fn set_xp4_power_switch(&mut self, on: bool) -> Result<(), String> {
+        self.camera.set_xp4_power_switch(on)
+    }
+    fn power_cycle(&mut self) -> Result<(), String> {
+        let reopen = self
+            .reopen
+            .as_mut()
+            .ok_or_else(|| "power cycle is not configured for this camera".to_owned())?;
+        self.camera = reopen(&self.camera)?;
+        self.read_at = std::time::Instant::now() - FRAME_INTERVAL;
+        self.patches_from = self.camera.session.board.now();
+        self.next_patch = None;
+        self.apply_due_patches()
+    }
+
     fn finish(self) -> Result<serde_json::Value, String> {
         Ok(serde_json::json!({
             "guest_ticks": self.camera.session.board.now(),

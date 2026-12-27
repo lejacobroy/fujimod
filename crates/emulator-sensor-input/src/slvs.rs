@@ -46,7 +46,9 @@ pub struct Wiring {
     ///
     /// The timing frames also go on while the sensor is in standby, as long as the sensor
     /// command block's timing generator runs ([`Sensor::generator_running`]). An enabled input
-    /// buffer completes its frame at the end of each of them, data or not.
+    /// buffer completes its frame at the end of each of them, data or not. A sensor in standby
+    /// reads no frame out: its timing frames raise the frame-start timing and no frame-end
+    /// timing.
     pub timing_without_link: bool,
     pub control: Control,
 }
@@ -57,6 +59,8 @@ pub struct Receiver {
     period_ticks: u64,
     active_ticks: u64,
     input_buffer: Option<super::input_buffer::InputBuffer>,
+    /// Shared with the display controllers; construction input, not state.
+    display_clock: Option<super::sensor::DisplayFrameClock>,
 }
 impl Receiver {
     pub fn new(
@@ -84,6 +88,7 @@ impl Receiver {
             period_ticks,
             active_ticks,
             input_buffer: None,
+            display_clock: None,
         })
     }
     pub fn with_input_buffer(mut self, input: super::input_buffer::InputBuffer) -> Self {
@@ -135,6 +140,41 @@ impl Receiver {
                 && self.wiring.timing_output
                 && (self.sensor.streaming() || self.sensor.generator_running())
     }
+    /// Let frames the sensor starts on the display's frame ([`Sensor::waits_for_display`])
+    /// follow `clock`.
+    pub fn with_display_clock(mut self, clock: super::sensor::DisplayFrameClock) -> Self {
+        self.display_clock = Some(clock);
+        self
+    }
+    /// The (frame start, period) of the running display whose frames start the sensor's; `None`
+    /// for a sensor that does not wait for it, or while it is stopped.
+    fn display_frame(&self) -> Option<(u64, u64)> {
+        let clock = self.display_clock.as_ref();
+        let clock = clock.filter(|_| self.sensor.waits_for_display())?;
+        let running = clock.lock().unwrap().iter().flatten().next().copied();
+        running.filter(|&(_, period)| period > 0)
+    }
+    /// The length of the current frame: the display's while its frames start the sensor's,
+    /// in any readout, otherwise the sensor's own ([`Sensor::frame_ticks`]).
+    fn frame_length(&self) -> u64 {
+        self.display_frame().map_or_else(
+            || self.sensor.frame_ticks(self.period_ticks),
+            |(_, period)| period,
+        )
+    }
+    /// The start of the frame after one that started (or a source that began) at `at`: a frame
+    /// length later or, for a sensor that waits for the display, the first display frame at
+    /// least half a frame later. Without a running display it keeps the frame length.
+    fn next_frame_start(&self, at: u64) -> u64 {
+        let length = self.frame_length();
+        let Some((start, period)) = self.display_frame() else {
+            return at.saturating_add(length);
+        };
+        let earliest = at.saturating_add(length / 2);
+        let phase = start % period;
+        let frames = earliest.saturating_sub(phase).div_ceil(period);
+        phase.saturating_add(frames.saturating_mul(period))
+    }
     fn arm(&mut self, cx: &mut Cx<'_>) {
         let now = cx.now();
         self.arm_at(cx, now);
@@ -148,7 +188,7 @@ impl Receiver {
         if enabled && !self.state.armed {
             self.state.armed = true;
             self.state.generation = self.state.generation.wrapping_add(1);
-            let at = anchor.saturating_add(self.sensor.frame_ticks(self.period_ticks));
+            let at = self.next_frame_start(anchor);
             self.state.frame_deadline = Some(at);
             cx.schedule(at, self.state.generation);
         } else if !enabled && self.state.armed {
@@ -273,7 +313,6 @@ impl Device for Receiver {
             }
             if end && self.state.active && !self.state.link_frame {
                 self.state.active = false;
-                self.sensor.note_frame_end(at);
                 // Where the frame clock is the SoC's own timing generator, the input
                 // buffer's frame follows it, not the link's data. X-S10 3.11, opening the
                 // menu: the firmware stops the link and puts the sensor in standby, then
@@ -287,12 +326,19 @@ impl Device for Receiver {
                     cx.fail(error);
                     return;
                 }
-                if self.wiring.timing_output {
+                // A sensor in standby reads no frame out, so its timing-only frame raises the
+                // frame-start timing (above) but no frame-end timing (+0x144 bits 2|3). X-S10
+                // 3.11 MF live view: the firmware puts the sensor to sleep (0x024abac0) and
+                // counts 11 frame starts (0x02489600, frame-start callback 0x0247fed4) before
+                // it wakes it and reads a frame out. The frame-end callback 0x0248417c re-arms
+                // that count (0x0247f8bc), so a frame end in every sleeping frame keeps it at 1
+                // and live view never resumes. A streaming sensor with the link stopped (a
+                // long exposure) still ends its frames.
+                if self.wiring.timing_output && self.sensor.streaming() {
                     self.sensor.timing(cx, false);
                 }
             } else if end && self.state.active {
                 self.state.active = false;
-                self.sensor.note_frame_end(at);
                 if let Some(input) = &self.input_buffer
                     && let Err(error) = input.frame(cx)
                 {
@@ -343,7 +389,7 @@ impl Device for Receiver {
                 }
                 // A frame of a decoded readout may be shorter than the stand-in's active
                 // phase (see `Sensor::frame_ticks`): the frame ends within its own period.
-                let period = self.sensor.frame_ticks(self.period_ticks);
+                let period = self.frame_length();
                 let active = self.active_ticks.min(period / 2).max(1);
                 self.sensor.note_frame_start(at, period, active);
                 let deadline = at.saturating_add(active);
@@ -354,7 +400,7 @@ impl Device for Receiver {
                 self.sensor.forget_frames();
             }
             if !end {
-                let deadline = at.saturating_add(self.sensor.frame_ticks(self.period_ticks));
+                let deadline = self.next_frame_start(at);
                 self.state.frame_deadline = Some(deadline);
                 cx.schedule(deadline, self.state.generation);
             }
@@ -610,14 +656,17 @@ mod tests {
     }
 
     #[test]
-    fn frames_of_the_decoded_readout_follow_the_frame_length_register() {
-        // X-T5 4.31: readout 0x07 (sensor register 0x01) lasts (0x18/0x19 + 2) x 2 lines.
-        let sensor = Sensor::new(None, gates((0x59, 4))).with_frame_timing(
-            super::super::sensor::FrameTiming {
-                readout: 7,
-                line_ticks: 6000,
-            },
-        );
+    fn frames_of_a_timed_readout_follow_the_timing_generator() {
+        // X-T5 4.32, contrast AF at 1/8000 s: readout 0x07 (sensor register 0x01).
+        let timing = super::super::sensor::GeneratorTiming {
+            readouts: vec![1, 3, 5, 7],
+            shutter: 0x18,
+            clock_hz: 72_000_000,
+            ticks_per_second: 1_000_000_000,
+            display_synced_lines: None,
+            front: None,
+        };
+        let sensor = Sensor::new(None, gates((0x59, 4))).with_generator_timing(timing);
         {
             let mut s = sensor.0.lock().unwrap();
             s.registers
@@ -642,21 +691,22 @@ mod tests {
         let mut host = RecordingHost::default();
         receiver.write(&mut Cx::new(&mut host, 0, 0, 0), BASE + 0x10c, 4, 3);
         receiver.write(&mut Cx::new(&mut host, 0, 0, 0), BASE, 4, 0x11);
-        // Live-view readout: its line length is not decoded, so the stand-in period holds.
+        // Live-view readout, which is not listed: the stand-in period holds.
         assert_eq!(receiver.next_deadline(0), Some(PERIOD));
         host.now = PERIOD;
         receiver.advance(&mut Cx::new(&mut host, 0, 0, 0));
         assert_eq!(receiver.next_deadline(PERIOD), Some(PERIOD + ACTIVE));
-        // No frame has ended in the decoded readout: there is no frame end to follow.
-        assert_eq!(sensor.next_frame_end(PERIOD), None);
-        // The AF readout with the 432-line frame (214 + 2 line pairs of 6 us): the next frame
-        // starts 2592 us after this one, and each frame ends within its own period.
+        // The AF readout with 432 lines of 432 clocks: the next frame starts 2592 us after
+        // this one, and each frame ends within its own period. The shutter line (0x18) is
+        // where the exposure starts, not the frame length.
+        sensor.generator_write(0x194, 0x2_01b0);
+        sensor.generator_write(0x198, 0x40_01b0);
         sensor
             .0
             .lock()
             .unwrap()
             .registers
-            .extend([(0x01, 0x07), (0x18, 214), (0x19, 0)]);
+            .extend([(0x01, 0x07), (0x18, 142), (0x19, 0)]);
         assert_eq!(sensor.frame_ticks(PERIOD), 2_592_000);
         host.now = PERIOD + ACTIVE;
         receiver.advance(&mut Cx::new(&mut host, 0, 0, 0));
@@ -672,19 +722,9 @@ mod tests {
             receiver.next_deadline(host.now),
             Some(2 * PERIOD + 2_592_000)
         );
-        // The sensor keeps that frame's end for the models that process its frames, and the
-        // frames after it end one frame length apart.
+        // The models that process its frames can follow them.
         let end = 2 * PERIOD + 1_296_000;
-        assert_eq!(sensor.next_frame_end(end - 1), Some(end));
-        assert_eq!(sensor.next_frame_end(end), Some(end + 2_592_000));
-        assert_eq!(
-            sensor.next_frame_end(end + 2_592_000),
-            Some(end + 5_184_000)
-        );
-        // Back in the live-view readout there is none.
-        sensor.0.lock().unwrap().registers.insert(0x01, 0x23);
-        assert_eq!(sensor.next_frame_end(end), None);
-        sensor.0.lock().unwrap().registers.insert(0x01, 0x07);
+        assert_eq!(sensor.next_delivered_frame_end(end), Some(end + 2_592_000));
         // Without the opt-in the same registers keep the stand-in period.
         let plain = Sensor::new(None, gates((0x59, 4)));
         plain
@@ -692,10 +732,8 @@ mod tests {
             .lock()
             .unwrap()
             .registers
-            .extend([(0x01, 0x07), (0x18, 214)]);
+            .extend([(0x01, 0x07), (0x18, 142)]);
         assert_eq!(plain.frame_ticks(PERIOD), PERIOD);
-        plain.note_frame_end(PERIOD);
-        assert_eq!(plain.next_frame_end(0), None);
     }
     #[test]
     fn standby_dma_high_address_irq_ack_and_cancel() {
@@ -795,7 +833,9 @@ mod tests {
     /// X-S10 3.11: opening the menu stops the link and puts the sensor in standby (register 0
     /// bit 0) while the timing generator runs; the mode change counts timing callbacks. With
     /// `timing_without_link` the timing frames go on, without data, until the generator stops;
-    /// with the generator stopped, standby ends them at once.
+    /// with the generator stopped, standby ends them at once. A sensor in standby reads no
+    /// frame out: its timing frames raise the frame-start timing (+0x144 bits 0|1) and no
+    /// frame-end timing (bits 2|3).
     #[test]
     fn timing_frames_follow_the_running_generator_while_the_sensor_is_in_standby() {
         for running in [true, false] {
@@ -824,7 +864,8 @@ mod tests {
                 assert_eq!(timing(&sensor) & 3, if running { 3 } else { 0 });
                 host.now = frame * PERIOD + ACTIVE;
                 receiver.advance(&mut Cx::new(&mut host, 0, 0, 0));
-                assert_eq!(timing(&sensor), if running { 15 } else { 0 });
+                // No read-out in standby: the frame start's timing only, no frame end.
+                assert_eq!(timing(&sensor), if running { 3 } else { 0 });
                 sensor.image_write(&mut Cx::new(&mut host, 0, 0, 0), 0x144, 15);
             }
             // No data and no receiver causes in standby.
@@ -838,6 +879,40 @@ mod tests {
             assert_eq!(timing(&sensor), 0);
             assert_eq!(receiver.next_deadline(host.now), None);
         }
+    }
+    /// X-S10 3.11 MF live view: the firmware stops the link, puts the sensor to sleep (standby)
+    /// and counts frame starts before it wakes it for one read-out. Each sleeping frame raises
+    /// the frame-start timing and none raises the frame-end timing; once the sensor is awake and
+    /// the link runs, the next frame ends again.
+    #[test]
+    fn sleeping_frames_start_without_ending_until_the_sensor_wakes() {
+        let (sensor, mut receiver, mut host) = rig(true);
+        receiver.wiring.timing_without_link = true;
+        sensor.generator_write(0x184, 1);
+        enable(&mut receiver, &mut host);
+        let timing = |sensor: &Sensor| sensor.image_reg(0x144);
+        receiver.write(&mut Cx::new(&mut host, 0, 0, 0), BASE, 4, 0);
+        sensor.0.lock().unwrap().registers.insert(0, 0x15);
+        for frame in 1..=11 {
+            host.now = frame * PERIOD;
+            receiver.advance(&mut Cx::new(&mut host, 0, 0, 0));
+            assert_eq!(timing(&sensor), 3, "frame {frame} start");
+            host.now = frame * PERIOD + ACTIVE;
+            receiver.advance(&mut Cx::new(&mut host, 0, 0, 0));
+            assert_eq!(timing(&sensor), 3, "frame {frame} end");
+            sensor.image_write(&mut Cx::new(&mut host, 0, 0, 0), 0x144, 15);
+        }
+        assert_eq!(sensor.0.lock().unwrap().frames[0], 0);
+        // The firmware wakes the sensor and restarts the link: the next frame is read out.
+        sensor.0.lock().unwrap().registers.insert(0, 0x14);
+        assert!(sensor.streaming());
+        enable(&mut receiver, &mut host);
+        host.now = 12 * PERIOD;
+        receiver.advance(&mut Cx::new(&mut host, 0, 0, 0));
+        host.now = 12 * PERIOD + ACTIVE;
+        receiver.advance(&mut Cx::new(&mut host, 0, 0, 0));
+        assert_eq!(timing(&sensor), 15);
+        assert_eq!(sensor.0.lock().unwrap().frames[0], 1);
     }
     /// An enabled input buffer completes a statistics frame at the end of every frame of the
     /// frame clock, a timing-only frame too (link stopped, sensor in standby, generator

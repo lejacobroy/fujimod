@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 use fujimod_catalog::reference::{ConnectionSignal, ResolvedSelection};
 use fujimod_catalog_construction::ConstructionModel;
 use fujimod_catalog_controls::{
-    AdcCondition, AdcEncoderCalibration, AdcInterval, ControlBehavior, ControlMotion,
+    AdcCondition, AdcEncoderCalibration, AdcInterval, AdcTerm, ControlBehavior, ControlMotion,
     ElectricalInput, FirmwareControlIds, InputBinding, InputTarget, LocatedInput, PhysicalControl,
     PhysicalControls,
-    facts::{ConfigurationLocation, ControlInterface, DecodedTouch},
+    facts::{ConfigurationLocation, ControlInterface, DecodedTouch, GpioScanner},
 };
 use serde::Serialize;
 
@@ -83,6 +83,14 @@ pub struct Wire {
     pub scanner_record: Option<ScannerRecord>,
 }
 
+/// One concrete electrical term inside a conjunction predicate.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConjunctionTerm {
+    Adc { channel: u8, interval: AdcInterval },
+    Gpio { port: u8, pin: u8, active_level: u8 },
+}
+
 /// An electrical predicate on concrete body signals.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -104,7 +112,7 @@ pub enum WireKind {
         expected_result: Option<u32>,
     },
     AdcConjunction {
-        terms: Vec<(u8, AdcInterval)>,
+        terms: Vec<ConjunctionTerm>,
         expected_result: u32,
     },
     /// Active when the minuend ladder's band index minus the subtrahend
@@ -174,7 +182,10 @@ impl WireKind {
                 .collect(),
             Self::AdcConjunction { terms, .. } => terms
                 .iter()
-                .map(|(channel, interval)| (*channel, interval))
+                .filter_map(|term| match term {
+                    ConjunctionTerm::Adc { channel, interval } => Some((*channel, interval)),
+                    ConjunctionTerm::Gpio { .. } => None,
+                })
                 .collect(),
             Self::AdcIndexDifference {
                 minuend,
@@ -504,6 +515,16 @@ impl Resolver<'_> {
             return Ok(row);
         }
         let (actions, positions) = declarations(id, control.behavior.as_ref());
+        // A dial's rotation keys that no firmware input row names cannot be
+        // located, and the rotation reaches the firmware through its encoder
+        // instead. Leave them out so the dial's press still resolves.
+        let actions: Vec<(String, Group)> = actions
+            .into_iter()
+            .filter(|(action, group)| {
+                !(matches!(action.as_str(), "decrease" | "increase")
+                    && group.iter().any(|(_, binding)| self.unrouted(binding)))
+            })
+            .collect();
         let mut located: Vec<(String, &LocatedInput)> = Vec::new();
         let mut direct: BTreeMap<String, Wire> = BTreeMap::new();
         let mut bind = |control_id: &str, binding: &Option<InputBinding>| -> Result<(), String> {
@@ -659,6 +680,19 @@ impl Resolver<'_> {
         Err("Body has no unique X-mount lens node".into())
     }
 
+    /// Whether a binding is a debug key that no firmware input row names.
+    fn unrouted(&self, binding: &Option<InputBinding>) -> bool {
+        matches!(
+            binding,
+            Some(InputBinding::DebugKey { name })
+                if !self
+                    .ids
+                    .inputs
+                    .iter()
+                    .any(|input| input.debug_key.as_deref() == Some(name.as_str()))
+        )
+    }
+
     /// The one located input a binding names for a control, preferring
     /// inputs with a located electrical predicate.
     fn input(&self, control_id: &str, binding: &InputBinding) -> Result<&LocatedInput, String> {
@@ -745,9 +779,13 @@ impl Resolver<'_> {
         Ok(&connection.signals)
     }
 
+    /// The GPIO contacts of a body connection. An interrupt is a
+    /// notification of a contact's edge, not another contact, so a key and
+    /// its interrupt line can share one connection.
     fn gpio_pins(&self, id: &str) -> Result<Vec<(u8, u8)>, String> {
         self.connection(id)?
             .iter()
+            .filter(|signal| !matches!(signal, ConnectionSignal::Interrupt { .. }))
             .map(|signal| match signal {
                 ConnectionSignal::Gpio { port, pin, .. } => Ok((*port, *pin)),
                 _ => Err(format!("Control input has incompatible body wiring: {id}")),
@@ -781,11 +819,25 @@ impl Resolver<'_> {
             } => WireKind::AdcConjunction {
                 terms: terms
                     .iter()
-                    .map(|term| {
-                        Ok((
-                            self.one_adc_channel(&term.connection_id)?,
-                            term.interval.clone(),
-                        ))
+                    .map(|term| match term {
+                        AdcTerm::Adc(term) => Ok(ConjunctionTerm::Adc {
+                            channel: self.one_adc_channel(&term.connection_id)?,
+                            interval: term.interval.clone(),
+                        }),
+                        AdcTerm::Gpio(term) => {
+                            let pins = self.gpio_pins(&term.connection_id)?;
+                            let [(port, pin)] = pins.as_slice() else {
+                                return Err(format!(
+                                    "Control input has incompatible body wiring: {}",
+                                    term.connection_id
+                                ));
+                            };
+                            Ok(ConjunctionTerm::Gpio {
+                                port: *port,
+                                pin: *pin,
+                                active_level: u8::from(term.expected_level),
+                            })
+                        }
                     })
                     .collect::<Result<_, String>>()?,
                 expected_result: *expected_result,
@@ -915,12 +967,20 @@ impl Resolver<'_> {
                         "GPIO predicate differs from body contact count: {connection_id}"
                     ));
                 }
-                WireKind::GpioContacts {
-                    pins,
-                    levels: expected_levels
-                        .iter()
-                        .map(|level| u8::from(*level))
-                        .collect(),
+                match (pins.as_slice(), expected_levels.as_slice()) {
+                    // A single contact is the same input as a single-pad GPIO.
+                    ([(port, pin)], [level]) => WireKind::Gpio {
+                        port: *port,
+                        pin: *pin,
+                        active_level: u8::from(*level),
+                    },
+                    _ => WireKind::GpioContacts {
+                        pins: pins.clone(),
+                        levels: expected_levels
+                            .iter()
+                            .map(|level| u8::from(*level))
+                            .collect(),
+                    },
                 }
             }
             ElectricalInput::Adc {
@@ -1119,11 +1179,25 @@ pub fn digital_key(
         .map(|ids| decode::<FirmwareControlIds>(ids, "firmware control IDs"))
         .transpose()?;
     let found = ids.iter().flat_map(|ids| &ids.inputs).find(|input| {
-        input
+        if !matches!(input.target, InputTarget::Control { .. }) {
+            return false;
+        }
+        let by_debug_key = input
             .debug_key
             .as_ref()
-            .is_some_and(|key| key.eq_ignore_ascii_case(name))
-            && matches!(input.target, InputTarget::Control { .. })
+            .is_some_and(|key| key.eq_ignore_ascii_case(name));
+        // A scanner row with no debug key is named by its row identity; it counts
+        // only when the firmware located it as a direct GPIO comparison.
+        let by_row = input.debug_key.is_none()
+            && input.id.eq_ignore_ascii_case(name)
+            && matches!(
+                input.electrical,
+                Some(ElectricalInput::Gpio {
+                    scanner: GpioScanner::Direct,
+                    ..
+                })
+            );
+        by_debug_key || by_row
     });
     let (connection_id, expected) = match found.and_then(|input| input.electrical.as_ref()) {
         Some(ElectricalInput::Gpio {
@@ -1297,6 +1371,10 @@ pub struct AnalogKey {
     pub channel: u8,
     /// The band that reads as this key pressed.
     pub band: AdcInterval,
+    /// Further bands that also read this key. A ladder's combination readings
+    /// are listed for every key in them, so a lone press is what remains of
+    /// all this key's bands once every other input's are removed.
+    pub also: Vec<AdcInterval>,
     /// Bands of the other inputs on the same channel.
     pub others: Vec<AdcInterval>,
     /// Where the running firmware keeps the configuration that
@@ -1401,19 +1479,21 @@ pub fn analog_key(selection: &ResolvedSelection, name: &str) -> Result<Option<An
     else {
         return Ok(None);
     };
-    // A band that needs other scanner rows released holds for a press of
-    // this key alone, which is what a named key drives.
-    let (band, shifted) = match intervals.as_slice() {
+    let plain = |band: &AdcInterval| band.condition().is_none() && band.exclusions().is_empty();
+    let (band, also, shifted) = match intervals.as_slice() {
+        [band, also @ ..] if plain(band) && also.iter().all(plain) => {
+            (band.clone(), also.to_vec(), Vec::new())
+        }
+        // A band that needs other scanner rows released holds for a press of
+        // this key alone, which is what a named key drives.
         [band]
-            if matches!(
-                band.condition(),
-                None | Some(AdcCondition::RowsInactive { .. })
-            ) && band.exclusions().is_empty() =>
+            if matches!(band.condition(), Some(AdcCondition::RowsInactive { .. }))
+                && band.exclusions().is_empty() =>
         {
-            (band.clone(), Vec::new())
+            (band.clone(), Vec::new(), Vec::new())
         }
         _ => match shifted_bands(intervals) {
-            Some(shifted) => (shifted[0].band.clone(), shifted),
+            Some(shifted) => (shifted[0].band.clone(), Vec::new(), shifted),
             None => return Ok(None),
         },
     };
@@ -1430,11 +1510,80 @@ pub fn analog_key(selection: &ResolvedSelection, name: &str) -> Result<Option<An
     Ok(Some(AnalogKey {
         channel: *channel,
         band,
+        also,
         others,
         calibration: located.calibration,
         analog_levels: located.analog_levels,
         shifted,
     }))
+}
+
+/// The ADC bands a key reads when the key is a conjunction of unconditional
+/// ADC bands on several channels: one band per term, each to be presented on
+/// its own channel while the others keep their levels. `None` when the key is
+/// not such a conjunction; an error when a term is a GPIO contact or a
+/// conditional band, which a single press cannot present.
+pub fn conjunction_keys(
+    selection: &ResolvedSelection,
+    name: &str,
+) -> Result<Option<Vec<AnalogKey>>, String> {
+    let located = locate(selection)?;
+    let kinds = |control: &LocatedControl| {
+        control
+            .input
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .flat_map(|(_, wires)| wires)
+            .map(|wire| wire.kind.clone())
+            .collect::<Vec<_>>()
+    };
+    let Some(kinds) = located
+        .controls
+        .iter()
+        .map(kinds)
+        .find(|kinds| !kinds.is_empty())
+    else {
+        return Ok(None);
+    };
+    let [WireKind::AdcConjunction { terms, .. }] = kinds.as_slice() else {
+        return Ok(None);
+    };
+    let mut keys = Vec::with_capacity(terms.len());
+    for term in terms {
+        let (channel, band) = match term {
+            ConjunctionTerm::Adc { channel, interval } => (*channel, interval),
+            ConjunctionTerm::Gpio { .. } => {
+                return Err(format!(
+                    "{name} reads a GPIO contact in its conjunction, which a press cannot present"
+                ));
+            }
+        };
+        if band.condition().is_some() || !band.exclusions().is_empty() {
+            return Err(format!(
+                "{name} reads a conditional band on channel {channel}, which a press cannot present"
+            ));
+        }
+        let others = located
+            .controls
+            .iter()
+            .flat_map(|control| &control.input)
+            .filter(|(key, _)| !key.eq_ignore_ascii_case(name))
+            .flat_map(|(_, wires)| wires)
+            .flat_map(|wire| wire.kind.analog_terms())
+            .filter(|(other, _)| *other == channel)
+            .map(|(_, interval)| interval.clone())
+            .collect();
+        keys.push(AnalogKey {
+            channel,
+            band: band.clone(),
+            also: Vec::new(),
+            others,
+            calibration: located.calibration,
+            analog_levels: located.analog_levels,
+            shifted: Vec::new(),
+        });
+    }
+    Ok(Some(keys))
 }
 
 /// One step of a command dial.
@@ -1863,6 +2012,66 @@ mod tests {
     }
 
     #[test]
+    fn x20_mode_dial_resolves_all_eleven_positions_on_adc3() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("x20-103")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        let dial = located
+            .controls
+            .iter()
+            .find(|c| c.id == "mode_dial")
+            .unwrap();
+        assert!(dial.unavailable.is_none(), "{:?}", dial.unavailable);
+        let expected = [
+            ("C1", "C1", 50, 137),
+            ("M (MANUAL)", "MANUAL", 138, 227),
+            ("A (APERTURE PRIORITY AE)", "APERTURE", 228, 317),
+            ("S (SHUTTER PRIORITY AE)", "SHUTTER", 318, 407),
+            ("P", "PROGRAM", 408, 497),
+            ("S (ADVANCED SR AUTO)", "EXR", 498, 589),
+            ("B (AUTO)", "AUTO", 590, 681),
+            ("Adv. (ADVANCED)", "ADVANCE", 682, 776),
+            ("SP (SCENE POSITION)", "SP", 777, 872),
+            ("F (MOVIE)", "MOVIE", 873, 972),
+            ("C2", "C2", 973, 1024),
+        ];
+        assert_eq!(dial.positions.len(), expected.len());
+        for (position, key_name, lower, upper) in expected {
+            let row = dial
+                .positions
+                .iter()
+                .find(|entry| entry.position == position)
+                .unwrap_or_else(|| panic!("missing position {position}"));
+            let [key] = row.keys.as_slice() else {
+                panic!("expected one key for {position}");
+            };
+            assert_eq!(key.as_str(), key_name);
+            let input = super::analog_key(&selection, key_name).unwrap().unwrap();
+            assert_eq!(input.channel, 3);
+            assert_eq!(input.analog_levels, 1024);
+            assert!(u32::from(upper) <= input.analog_levels);
+            let super::AdcInterval::Literal {
+                lower: actual_lower,
+                upper: actual_upper,
+                ..
+            } = input.band
+            else {
+                panic!("expected a fixed band for {key_name}");
+            };
+            assert_eq!((actual_lower, actual_upper), (lower, upper));
+        }
+        let records: std::collections::BTreeSet<u32> = dial
+            .input
+            .values()
+            .flatten()
+            .filter_map(|wire| wire.scanner_record.map(|record| record.physical))
+            .collect();
+        assert_eq!(records.len(), dial.positions.len());
+    }
+
+    #[test]
     fn xt20_focus_mode_positions_are_contact_patterns_on_bank_10() {
         let selection = ReferenceCatalog::bundled()
             .unwrap()
@@ -1968,6 +2177,129 @@ mod tests {
     }
 
     #[test]
+    fn gfx100s_focus_stick_wires_adc_and_gpio_conjunction_terms() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("gfx100s-213")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        let stick = located
+            .controls
+            .iter()
+            .find(|row| row.id == "focus_stick")
+            .unwrap();
+        assert_eq!(stick.unavailable, None);
+        for (action, key) in [
+            ("up", "8DIR_U"),
+            ("down", "8DIR_D"),
+            ("left", "8DIR_L"),
+            ("right", "8DIR_R"),
+            ("press", "8DIR_PUSH"),
+        ] {
+            assert_eq!(
+                stick.action(action),
+                Some(&[key.to_owned()][..]),
+                "{action}"
+            );
+            let [wire] = stick.input[key].as_slice() else {
+                panic!("expected one wire for {key}");
+            };
+            let super::WireKind::AdcConjunction {
+                terms,
+                expected_result,
+            } = &wire.kind
+            else {
+                panic!("expected AdcConjunction for {key}, got {:?}", wire.kind);
+            };
+            assert_eq!(*expected_result, 1, "{key}");
+            assert_eq!(terms.len(), 2, "{key}");
+            assert!(
+                matches!(terms[0], super::ConjunctionTerm::Adc { channel: 9, .. }),
+                "{key}: {:?}",
+                terms[0]
+            );
+            assert_eq!(
+                terms[1],
+                super::ConjunctionTerm::Gpio {
+                    port: 7,
+                    pin: 9,
+                    active_level: 0,
+                },
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn xh1_power_on_gpio_levels_read_the_shutter_keys_released() {
+        // Active-low contacts read high when released. The power-on snapshot
+        // must not start S1 or S2 pressed, or a press makes no edge.
+        let run: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../configurations/emulator/xh1-215/run.json"
+        ))
+        .unwrap();
+        let levels = run["preset"]["power_on_inputs"]["gpio_input"]["levels"]
+            .as_array()
+            .unwrap();
+        let bank0 = levels[0].as_u64().unwrap();
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        for name in ["S1", "S2"] {
+            let key = super::digital_key(&selection, name).unwrap().unwrap();
+            assert_eq!(key.port, 0, "{name}");
+            assert_eq!(bank0 >> key.pin & 1, 1, "{name} pin {} is pressed", key.pin);
+        }
+    }
+
+    #[test]
+    fn xh1_power_on_dial_presses_read_released() {
+        // The rear and front command dial presses are active-high contacts:
+        // released they read low, so a press is the rising edge. A snapshot
+        // that starts them high makes the press produce only the release edge.
+        let run: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../configurations/emulator/xh1-215/run.json"
+        ))
+        .unwrap();
+        let levels = run["preset"]["power_on_inputs"]["gpio_input"]["levels"]
+            .as_array()
+            .unwrap();
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        for (id, port, pin) in [
+            ("controls-contacts-0-13", 0, 13),
+            ("controls-contacts-2-2", 2, 2),
+        ] {
+            let connection = selection
+                .body
+                .connections
+                .iter()
+                .find(|connection| connection.id == id)
+                .unwrap();
+            let [
+                fujimod_catalog::reference::ConnectionSignal::Gpio {
+                    port: found_port,
+                    pin: found_pin,
+                    active_level,
+                },
+            ] = connection.signals.as_slice()
+            else {
+                panic!("{id} is not one GPIO contact");
+            };
+            assert_eq!(
+                (*found_port, *found_pin, *active_level),
+                (port, pin, true),
+                "{id}"
+            );
+            let word = levels[usize::from(port)].as_u64().unwrap();
+            assert_eq!(word >> pin & 1, 0, "{id} pin {pin} reads asserted at rest");
+        }
+    }
+
+    #[test]
     fn every_firmware_with_located_inputs_resolves_its_controls() {
         let catalog = ReferenceCatalog::bundled().unwrap();
         let mut resolved = 0;
@@ -2009,8 +2341,18 @@ mod tests {
                 })
             );
         }
-        // The firmware's S1 and S2 rows are not claimed by a wired input yet.
-        assert_eq!(super::digital_key(&selection, "S1").unwrap(), None);
+        // The firmware's S1 and S2 rows are wired through the same
+        // connections; the interrupt beside each contact is not a second key.
+        for (name, pin) in [("S1", 0), ("S2", 1)] {
+            assert_eq!(
+                super::digital_key(&selection, name).unwrap(),
+                Some(super::DigitalKey {
+                    port: 0,
+                    pin,
+                    active: false
+                })
+            );
+        }
     }
 
     #[test]
@@ -2073,6 +2415,123 @@ mod tests {
         ] {
             let dial = located.controls.iter().find(|row| row.id == id).unwrap();
             assert_eq!(dial.unavailable, None, "{id}");
+        }
+    }
+
+    /// Every electronic X-T30 II control but ON/OFF and the touch screen is
+    /// wired through hand-authored links. The command dials turn through their
+    /// countdown channels, which the generated file has no input rows for.
+    #[test]
+    fn xt30ii_controls_are_wired_except_power_and_touch() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xt30ii-204")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        assert!(located.calibration.is_some());
+        let unwired: Vec<_> = located
+            .controls
+            .iter()
+            .filter(|row| !row.mechanical && (row.unavailable.is_some() || row.input.is_empty()))
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(unwired, ["lcd_touchscreen", "on_off_switch"]);
+        // One position without a key would take the whole control away.
+        for row in &located.controls {
+            for position in &row.positions {
+                for key in &position.keys {
+                    assert!(row.input.contains_key(key), "{} {key}", row.id);
+                }
+            }
+        }
+        for (key, pin) in [("S1", 0), ("S2", 1)] {
+            assert_eq!(
+                super::digital_key(&selection, key).unwrap(),
+                Some(super::DigitalKey {
+                    port: 0,
+                    pin,
+                    active: false
+                })
+            );
+        }
+        for (key, control, channel, direction) in [
+            ("CMD_RIGHT", "rear_command_dial", 2, 1),
+            ("CMD_LEFT", "rear_command_dial", 2, -1),
+            ("CMD2_R", "front_command_dial", 4, 1),
+            ("CMD2_L", "front_command_dial", 4, -1),
+        ] {
+            assert_eq!(
+                super::dial_step(&selection, key).unwrap(),
+                Some(super::DialStep {
+                    control: control.into(),
+                    counter: super::DialCounter::Countdown(channel),
+                    direction,
+                })
+            );
+        }
+    }
+
+    /// The X-T1's shutter-speed and exposure-compensation dials bind every
+    /// position to a scanner row through hand-authored links.
+    #[test]
+    fn xt1_shutter_and_exposure_dials_bind_every_position() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xt1-552")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        for (control, inputs) in [
+            ("shutter_speed_dial", 17),
+            ("exposure_compensation_dial", 19),
+        ] {
+            let row = located
+                .controls
+                .iter()
+                .find(|row| row.id == control)
+                .unwrap();
+            assert!(
+                row.unavailable.is_none(),
+                "{control}: {:?}",
+                row.unavailable
+            );
+            assert_eq!(row.input.len(), inputs, "{control}");
+            for position in &row.positions {
+                for key in &position.keys {
+                    assert!(row.input.contains_key(key), "{control} {key}");
+                }
+            }
+        }
+    }
+
+    /// The X-T1's VIEW MODE and movie-record buttons are claimed through
+    /// hand-authored links, and their active-low pads rest released.
+    #[test]
+    fn xt1_view_and_movie_buttons_are_wired_to_pads_that_rest_released() {
+        let body: serde_json::Value =
+            serde_json::from_str(include_str!("../../../catalog/bodies/xt1/body.json")).unwrap();
+        let levels =
+            body["hardware"]["board"]["native_device_inputs"]["serial_gpio"]["input_levels"]
+                .as_array()
+                .unwrap();
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xt1-552")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        for (control, port, pin) in [("view_mode_button", 3, 10), ("movie_record_button", 1, 4)] {
+            let row = located
+                .controls
+                .iter()
+                .find(|row| row.id == control)
+                .unwrap();
+            assert!(
+                row.unavailable.is_none(),
+                "{control}: {:?}",
+                row.unavailable
+            );
+            assert!(!row.input.is_empty(), "{control}");
+            let level = levels[port].as_u64().unwrap();
+            assert_eq!(level >> pin & 1, 1, "{control} rests pressed");
         }
     }
 
@@ -2173,6 +2632,190 @@ mod tests {
     }
 
     #[test]
+    fn xh1_shutter_stages_are_the_firmware_s1_and_s2_keys() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        // The firmware's control links map its S1 and S2 keys to the shutter;
+        // the body's shutter stages must name the same keys for a press to
+        // reach them.
+        let located = super::locate(&selection).unwrap();
+        let shutter = located
+            .controls
+            .iter()
+            .find(|row| row.id == "shutter_button")
+            .unwrap();
+        assert_eq!(
+            shutter.action("half_press"),
+            Some(&["S1".to_owned()][..]),
+            "half_press"
+        );
+        assert_eq!(
+            shutter.action("full_press"),
+            Some(&["S1".to_owned(), "S2".to_owned()][..]),
+            "full_press"
+        );
+    }
+
+    #[test]
+    fn xh1_rear_dial_press_resolves_when_rotation_keys_are_unrouted() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        // The firmware names no input row for CMD_LEFT or CMD_RIGHT; the press
+        // CMD_PUSH is the dial's electrical contact on GPIO 0:13.
+        let located = super::locate(&selection).unwrap();
+        let dial = located
+            .controls
+            .iter()
+            .find(|row| row.id == "rear_command_dial")
+            .unwrap();
+        assert_eq!(dial.unavailable, None);
+        assert_eq!(dial.action("decrease"), None);
+        assert_eq!(dial.action("increase"), None);
+        assert_eq!(
+            dial.action("press"),
+            Some(&["CMD_PUSH".to_owned()][..]),
+            "press"
+        );
+        // One contact on GPIO 0:13, at the firmware's expected level (false).
+        assert_eq!(
+            dial.input["CMD_PUSH"][0].kind,
+            super::WireKind::Gpio {
+                port: 0,
+                pin: 13,
+                active_level: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn xh1_backlight_scanner_row_resolves_to_its_direct_gpio_contact() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        // The firmware locates scanner row 25 as a direct comparison of GPIO 0:14
+        // at expected level false; the row has no debug key.
+        let key = super::digital_key(&selection, "row-25")
+            .unwrap()
+            .expect("row-25 has a located direct GPIO contact");
+        assert_eq!((key.port, key.pin, key.active), (0, 14, false));
+    }
+
+    #[test]
+    fn xh1_focus_stick_directions_and_push_are_located_keys() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        let stick = located
+            .controls
+            .iter()
+            .find(|row| row.id == "focus_stick")
+            .unwrap();
+        assert_eq!(stick.unavailable, None);
+        for (action, key) in [
+            ("up", "8DIR_U"),
+            ("down", "8DIR_D"),
+            ("left", "8DIR_L"),
+            ("right", "8DIR_R"),
+            ("press", "8DIR_PUSH"),
+        ] {
+            assert_eq!(
+                stick.action(action),
+                Some(&[key.to_owned()][..]),
+                "{action}"
+            );
+            assert!(stick.input.contains_key(key), "{key} has no wire");
+        }
+        // The push is the stick centred on channel 9 while channel 3 reads the
+        // push band: a conjunction of those two ADC terms.
+        let [wire] = stick.input["8DIR_PUSH"].as_slice() else {
+            panic!("expected one wire for the push");
+        };
+        let super::WireKind::AdcConjunction {
+            terms,
+            expected_result,
+        } = &wire.kind
+        else {
+            panic!("expected AdcConjunction for the push, got {:?}", wire.kind);
+        };
+        assert_eq!(*expected_result, 1);
+        assert!(
+            matches!(terms[0], super::ConjunctionTerm::Adc { channel: 9, .. }),
+            "{:?}",
+            terms[0]
+        );
+        assert!(
+            matches!(terms[1], super::ConjunctionTerm::Adc { channel: 3, .. }),
+            "{:?}",
+            terms[1]
+        );
+    }
+
+    #[test]
+    fn xh1_focus_push_presents_one_band_per_channel_and_directions_stay_single() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        let keys = super::conjunction_keys(&selection, "8DIR_PUSH")
+            .unwrap()
+            .expect("the push is a conjunction");
+        let channels: Vec<u8> = keys.iter().map(|key| key.channel).collect();
+        assert_eq!(channels, vec![9, 3]);
+        assert_eq!(super::conjunction_keys(&selection, "8DIR_U").unwrap(), None);
+        assert!(super::analog_key(&selection, "8DIR_U").unwrap().is_some());
+    }
+
+    #[test]
+    fn xh1_delete_and_fn2_buttons_press_their_direct_gpio_contacts() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xh1-215")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        for (control, key, port, pin) in [
+            ("delete_button", "DELETE", 13, 6),
+            ("fn2_button", "FUNCTION2", 2, 4),
+        ] {
+            let row = located
+                .controls
+                .iter()
+                .find(|row| row.id == control)
+                .unwrap_or_else(|| panic!("{control} is not located"));
+            assert_eq!(row.unavailable, None, "{control}");
+            assert_eq!(
+                row.action("press"),
+                Some(&[key.to_owned()][..]),
+                "{control}"
+            );
+            assert_eq!(
+                row.input[key][0].kind,
+                super::WireKind::Gpio {
+                    port,
+                    pin,
+                    active_level: 0,
+                },
+                "{key}"
+            );
+            assert_eq!(
+                super::digital_key(&selection, key).unwrap(),
+                Some(super::DigitalKey {
+                    port,
+                    pin,
+                    active: false
+                }),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn calibration_uses_the_live_pointer_of_the_selected_storage_layout() {
         use fujimod_catalog_controls::facts::ConfigurationLocation;
         let selection = ReferenceCatalog::bundled()
@@ -2216,6 +2859,102 @@ mod tests {
         assert!(wire.scanner_record.is_some());
         assert_eq!(located.analog_levels, 1024);
         assert!(located.calibration.is_some());
+    }
+
+    #[test]
+    fn xe4_menu_ok_is_a_configuration_band_on_the_12_bit_xp4_adc() {
+        use fujimod_catalog_controls::AdcInterval;
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xe4-201")
+            .unwrap();
+        // The XP4 ADC takes samples up to 4095; bands resolved against more
+        // levels ask it for samples it refuses.
+        assert_eq!(super::locate(&selection).unwrap().analog_levels, 4096);
+        let menu = super::analog_key(&selection, "exe_m").unwrap().unwrap();
+        assert_eq!(menu.channel, 3);
+        assert_eq!(menu.analog_levels, 4096);
+        assert!(matches!(menu.band, AdcInterval::ConfigurationU16 { .. }));
+        assert!(menu.calibration.is_some());
+    }
+
+    #[test]
+    fn xe4_direct_gpio_buttons_resolve_to_pads_that_rest_released() {
+        let body: serde_json::Value =
+            serde_json::from_str(include_str!("../../../catalog/bodies/xe4/body.json")).unwrap();
+        let levels = body["hardware"]["reset_inputs"]["gpio_input"]["levels"]
+            .as_array()
+            .unwrap();
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xe4-201")
+            .unwrap();
+        for (name, port, pin) in [
+            ("S1", 0, 0),
+            ("S2", 0, 1),
+            ("CMD_PUSH", 0, 13),
+            ("FUNCTION", 0, 14),
+            ("AEAF_LOCK", 7, 5),
+            ("K_PLAY", 7, 6),
+            ("DRIVE", 7, 7),
+            ("K_Q", 7, 8),
+        ] {
+            let key = super::digital_key(&selection, name).unwrap().unwrap();
+            assert_eq!(
+                (key.port, key.pin, key.active),
+                (port, pin, false),
+                "{name}"
+            );
+            // A pad resting at its pressed level reads as a key held from
+            // power-on, and a press then changes nothing.
+            let level = levels[usize::from(port)].as_u64().unwrap();
+            assert_eq!(level >> pin & 1, 1, "{name} rests pressed");
+        }
+    }
+
+    #[test]
+    fn xe4_exposure_dial_thirds_without_debug_names_bind_their_scanner_rows() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xe4-201")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        let dial = located
+            .controls
+            .iter()
+            .find(|row| row.id == "exposure_compensation_dial")
+            .unwrap();
+        assert_eq!(dial.positions.len(), 20);
+        for row in ["row-20", "row-21", "row-29", "row-30"] {
+            assert!(
+                dial.input.get(row).is_some_and(|wires| !wires.is_empty()),
+                "{row} is not wired"
+            );
+        }
+    }
+
+    #[test]
+    fn xe4_shutter_dial_180x_binds_the_unnamed_row_between_125_and_250() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xe4-201")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        let dial = located
+            .controls
+            .iter()
+            .find(|row| row.id == "shutter_speed_dial")
+            .unwrap();
+        let order: Vec<&str> = dial.positions.iter().map(|p| p.position.as_str()).collect();
+        let at = order.iter().position(|id| *id == "180X").unwrap();
+        assert_eq!(&order[at - 1..=at + 1], ["250", "180X", "125"]);
+        assert_eq!(dial.positions[at].keys, ["row-46"]);
+        assert!(
+            dial.input
+                .get("row-46")
+                .is_some_and(|wires| !wires.is_empty()),
+            "row-46 is not wired"
+        );
     }
 
     #[test]
@@ -2266,10 +3005,11 @@ mod tests {
             .unwrap();
         let located = super::locate(&selection).unwrap();
         let control = |id: &str| located.controls.iter().find(|row| row.id == id).unwrap();
-        // The main-command dial's rotation is not located; its press still is.
+        // Both command dials' rotations are wired; the main dial's press
+        // still resolves through the SD chord contacts.
         let dial = control("main_command_dial");
         assert_eq!(dial.unavailable, None);
-        assert_eq!(dial.keys, ["CMD_PUSH"]);
+        assert_eq!(dial.keys, ["CMD_LEFT", "CMD_RIGHT", "CMD_PUSH"]);
         for (id, key, pins) in [
             ("main_command_dial", "CMD_PUSH", vec![(3, 10), (0, 10)]),
             ("fn_button", "FUNCTION", vec![(4, 4), (0, 11)]),
@@ -2284,5 +3024,123 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn x20_last_controls_resolve_their_firmware_inputs() {
+        use fujimod_catalog_controls::AdcInterval;
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("x20-103")
+            .unwrap();
+        let located = super::locate(&selection).unwrap();
+        let control = |id: &str| {
+            located
+                .controls
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap_or_else(|| panic!("missing control {id}"))
+        };
+
+        let q = control("quick_menu_button");
+        assert_eq!(q.unavailable, None);
+        assert_eq!(q.keys, ["K_Q"]);
+        let super::WireKind::Adc {
+            channel: 9,
+            intervals,
+            ..
+        } = &q.input["K_Q"][0].kind
+        else {
+            panic!("expected Q button ADC9 wire");
+        };
+        let [AdcInterval::Literal { lower, upper, .. }] = intervals.as_slice() else {
+            panic!("expected one literal Q button band");
+        };
+        assert_eq!((*lower, *upper), (600, 649));
+
+        let continuous = control("continuous_shooting_button");
+        assert_eq!(continuous.unavailable, None);
+        assert_eq!(continuous.keys, ["row-12"]);
+        assert_eq!(continuous.action("press"), Some(&["row-12".to_owned()][..]));
+        let wire = &continuous.input["row-12"][0];
+        assert!(matches!(
+            wire.kind,
+            super::WireKind::Gpio {
+                port: 2,
+                pin: 11,
+                active_level: 0,
+            }
+        ));
+        assert_eq!(wire.scanner_record.unwrap().physical, 24);
+
+        let exposure = control("exposure_compensation_dial");
+        assert_eq!(exposure.unavailable, None);
+        assert_eq!(exposure.positions.len(), 13);
+        let expected = [
+            ("-2", "row-23", 980u16, 1024u16),
+            ("-5/3", "row-24", 894, 979),
+            ("-4/3", "row-25", 811, 893),
+            ("-1", "row-26", 730, 810),
+            ("-2/3", "row-27", 651, 729),
+            ("-1/3", "row-28", 573, 650),
+            ("0", "row-29", 496, 572),
+            ("1/3", "row-30", 420, 495),
+            ("2/3", "row-31", 344, 419),
+            ("+1", "row-32", 269, 343),
+            ("4/3", "row-33", 193, 268),
+            ("5/3", "row-34", 116, 192),
+            ("+2", "row-35", 50, 115),
+        ];
+        for (position, key, lower, upper) in expected {
+            let entry = exposure
+                .positions
+                .iter()
+                .find(|entry| entry.position == position)
+                .unwrap_or_else(|| panic!("missing position {position}"));
+            assert_eq!(entry.keys, [key]);
+            assert_eq!(entry.active, Some(true));
+            let super::WireKind::Adc {
+                channel: 4,
+                intervals,
+                ..
+            } = &exposure.input[key][0].kind
+            else {
+                panic!("expected ADC4 wire for {position}");
+            };
+            let [
+                AdcInterval::Literal {
+                    lower: actual_lower,
+                    upper: actual_upper,
+                    ..
+                },
+            ] = intervals.as_slice()
+            else {
+                panic!("expected one literal band for {position}");
+            };
+            assert_eq!((*actual_lower, *actual_upper), (lower, upper), "{position}");
+        }
+
+        let flash = control("flash_pop_up_switch");
+        assert_eq!(flash.unavailable, None);
+        assert_eq!(flash.keys, ["POP"]);
+        let states: Vec<_> = flash
+            .positions
+            .iter()
+            .map(|entry| (entry.position.as_str(), entry.active))
+            .collect();
+        assert_eq!(states, [("lowered", Some(true)), ("raised", Some(false))]);
+        for entry in &flash.positions {
+            assert_eq!(entry.keys, ["POP"]);
+        }
+        let wire = &flash.input["POP"][0];
+        assert!(matches!(
+            wire.kind,
+            super::WireKind::Gpio {
+                port: 3,
+                pin: 2,
+                active_level: 0,
+            }
+        ));
+        assert_eq!(wire.scanner_record.unwrap().physical, 28);
     }
 }

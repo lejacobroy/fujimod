@@ -8,12 +8,14 @@ import type { Firmware } from '../../catalog';
 import type { ReleaseFiles } from '../../patch/release';
 import { loadOtaRelease, sdBootV2AssetBase, type SdBootV2Release } from '../../ota/release';
 import {
+  sdBootV2Files,
   sdBootV2For,
   sdBootV2Plan,
   conflicting,
   offered,
   recipeCatalog,
   releaseCameras,
+  manualOnly,
   type CardCamera,
 } from './plan';
 import { buildCard } from './build';
@@ -26,9 +28,12 @@ export function SdBootV2Download(props: {
   selection?: { params: URLSearchParams; onChange: (models: readonly string[]) => void };
   release?: ReleaseFiles & {
     firmwareTags?: Record<string, string>;
+    processorTags?: Record<string, string>;
     releaseBases?: Record<string, string>;
   };
   catalog: readonly Firmware[];
+  /** Names a community build's download, which the release counter leaves out. */
+  communityBuild?: string;
 }) {
   const card = () => props.release?.sd_card_files ?? [];
   const cameras = createMemo(() =>
@@ -51,12 +56,13 @@ export function SdBootV2Download(props: {
   const chosen = createMemo(() => cameras().filter((camera) => chosenIds().has(camera.id)));
   const blocked = createMemo(() => conflicting(cameras(), chosen(), card()));
   const processors = createMemo(() => [...new Set(chosen().map((camera) => camera.processor))]);
+  /** Cameras of different processors never share an SD card, so the first one's files apply. */
+  const boot = createMemo(() => sdBootV2For(processors()[0] ?? ''));
   const rootFiles = createMemo(() => [
     ...new Set(
-      processors().flatMap((processor) => {
-        const boot = sdBootV2For(processor);
-        return boot ? ['FFBOOT.BIN', 'FFSYS.BIN', boot.stage2] : [];
-      }),
+      chosen().flatMap((camera) =>
+        sdBootV2Files(card(), camera.processor, camera.id).files.map((file) => file.path),
+      ),
     ),
   ]);
   const recipes = createMemo(() => {
@@ -85,9 +91,11 @@ export function SdBootV2Download(props: {
       releases: loaded(),
       excluded: excluded(),
       firmwareTags: props.release?.firmwareTags,
+      processorTags: props.release?.processorTags,
     }),
   );
-  const pending = () => chosen().some((camera) => !releases().has(camera.id));
+  const pending = () =>
+    chosen().some((camera) => !manualOnly(camera) && !releases().has(camera.id));
   function choose(camera: CardCamera, checked: boolean) {
     const next = new Set(chosenIds());
     if (checked) next.add(camera.id);
@@ -103,7 +111,9 @@ export function SdBootV2Download(props: {
   const requested = new Set<string>();
   createEffect(chosen, (selection) => {
     if (!props.selection || !selection.length || !props.release) return;
-    for (const { id } of selection) {
+    for (const camera of selection) {
+      if (manualOnly(camera)) continue;
+      const { id } = camera;
       if (requested.has(id)) continue;
       requested.add(id);
       void loadOtaRelease(sdBootV2AssetBase(props.release, id), id)
@@ -132,8 +142,9 @@ export function SdBootV2Download(props: {
         releaseBases: release.releaseBases,
         progress: (done, total) => setProgress(`${formatBytes(done)} of ${formatBytes(total)}`),
       });
-      downloadBlob(zip, `fujimod-sd-card-${release.release}.zip`);
-      reportDownload({ release: release.release, kind: 'sd-card', cameras: chosen().length });
+      downloadBlob(zip, `fujimod-sd-card-${props.communityBuild ?? release.release}.zip`);
+      if (!props.communityBuild)
+        reportDownload({ release: release.release, kind: 'sd-card', cameras: chosen().length });
     } catch (reason) {
       setError(shownError(reason));
     } finally {
@@ -276,10 +287,8 @@ export function SdBootV2Download(props: {
         firmwareId: camera.id,
         name: `${camera.model} version ${camera.version}`,
       }))}
-      files={['FUJIMOD', ...rootFiles()]}
-      loader={processors()
-        .map((processor) => sdBootV2For(processor)?.stage2)
-        .find(Boolean)}
+      files={boot()?.automatic === null ? rootFiles() : ['FUJIMOD', ...rootFiles()]}
+      boot={boot()}
       download={undefined}
     />
   );

@@ -64,7 +64,9 @@ or the current directory for inline or standard-input JSON.\n\n\
 --picture SPEC, --picture-ev STOPS and --picture-focus N|N% replace the description's picture,\n\
 picture_ev and picture_focus.\n\
 Run flags: --seconds N (guest time), --wall-seconds N (host time), --instruction-limit COUNT,\n\
---status-every N (guest time), --output DIR, --screenshot PNG, --trace FILE [--trace-limit N],\n\
+--status-every N (guest time), --output DIR, --screenshot PNG,\n\
+--trace FILE [--trace-limit N] [--trace-skip N] [--symbols FILE]\n\
+  (skip the first N instruction entries; name exact addresses from a symbols JSON file),\n\
 --load-snapshot FILE, --save-snapshot FILE, --save-nor FILE (XP4), --save-card FILE, --quantum N,\n\
 --mod MANIFEST...,\n\
 --patch FILE, --stub NAME@ADDR=VALUE..., --discovery, --cpu-backend unicorn|dynarmic,\n\
@@ -147,6 +149,8 @@ impl Source {
 struct TraceFlags {
     path: String,
     limit: Option<usize>,
+    skip: Option<u64>,
+    symbols: Option<String>,
 }
 
 /// The host-local flags of one run: its limits, outputs and debugging aids.
@@ -199,7 +203,7 @@ enum Command {
 }
 
 /// Flags that take a value; `--gui` and `--discovery` are switches.
-const VALUED: [&str; 28] = [
+const VALUED: [&str; 30] = [
     "--camera",
     "--actions",
     "--picture",
@@ -213,6 +217,8 @@ const VALUED: [&str; 28] = [
     "--screenshot",
     "--trace",
     "--trace-limit",
+    "--trace-skip",
+    "--symbols",
     "--load-snapshot",
     "--save-snapshot",
     "--save-nor",
@@ -354,10 +360,19 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         "--trace-limit",
         number("--trace-limit", take("--trace-limit"))?,
     )?;
-    run.trace = match (take("--trace"), trace_limit) {
-        (Some(path), limit) => Some(TraceFlags { path, limit }),
-        (None, Some(_)) => return Err("--trace-limit requires --trace".into()),
-        (None, None) => None,
+    let trace_skip = number("--trace-skip", take("--trace-skip"))?;
+    let symbols = take("--symbols");
+    run.trace = match (take("--trace"), trace_limit, trace_skip, symbols) {
+        (Some(path), limit, skip, symbols) => Some(TraceFlags {
+            path,
+            limit,
+            skip,
+            symbols,
+        }),
+        (None, Some(_), _, _) => return Err("--trace-limit requires --trace".into()),
+        (None, _, Some(_), _) => return Err("--trace-skip requires --trace".into()),
+        (None, _, _, Some(_)) => return Err("--symbols requires --trace".into()),
+        (None, None, None, None) => None,
     };
     run.output = take("--output");
     run.screenshot = take("--screenshot");
@@ -705,11 +720,19 @@ impl Boot {
             .transpose()
     }
 
-    fn pc_trace(&self) -> Option<boot::TraceOutput> {
-        self.run.trace.as_ref().map(|trace| boot::TraceOutput {
-            path: PathBuf::from(&trace.path),
-            limit: trace.limit.unwrap_or(200_000),
-        })
+    fn pc_trace(&self) -> Result<Option<boot::TraceOutput>, String> {
+        self.run
+            .trace
+            .as_ref()
+            .map(|trace| {
+                boot::TraceOutput::new(
+                    PathBuf::from(&trace.path),
+                    trace.limit.unwrap_or(200_000),
+                    trace.skip.unwrap_or(0),
+                    self.path(&trace.symbols).as_deref(),
+                )
+            })
+            .transpose()
     }
 
     fn execution_policy(&self, exact_default: bool) -> ExecutionPolicy {
@@ -1053,7 +1076,7 @@ fn run_exr2(mut boot_options: Boot) -> Result<Outcome, String> {
     };
     let screenshot = boot_options.path(&run.screenshot);
     let limit = run.instruction_limit.unwrap_or(2_000_000_000);
-    let pc_trace = boot_options.pc_trace();
+    let pc_trace = boot_options.pc_trace()?;
     let cpu_backend = resolved.configuration.cpu_backend();
     let execution_policy =
         boot_options.execution_policy(pc_trace.is_some() || cpu_backend == RunCpuBackend::Dynarmic);
@@ -1085,19 +1108,12 @@ fn run_exr2(mut boot_options: Boot) -> Result<Outcome, String> {
             .write_physical(*address, &word.to_le_bytes())?;
     }
     session.board.set_execution_policy(execution_policy)?;
-    if let Some(awaited) = boot::host::schedule_positions(
+    boot::host::schedule_positions(
         &mut session,
         &selection,
         boot::EXR2_TICKS_PER_SECOND,
         &boot_options.actions.positions,
-    )?
-    .first()
-    {
-        return Err(format!(
-            "physical control is unavailable: {}",
-            awaited.control
-        ));
-    }
+    )?;
     let trace = pc_trace
         .as_ref()
         .map(|output| output.begin(&session))
@@ -1211,7 +1227,7 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
     if boot_options.camera.nand_image.is_some() {
         return Err("camera.nand_image does not apply to XP5 runs".into());
     }
-    let pc_trace = boot_options.pc_trace();
+    let pc_trace = boot_options.pc_trace()?;
     let execution_policy = boot_options.execution_policy(pc_trace.is_some());
     let gpio = (!boot_options.actions.gpio.is_empty()).then(|| {
         boot_options
@@ -1422,15 +1438,24 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     if !card.present || card.write_protected {
         return Err("an application-profile start always has a writable card".into());
     }
+    let trace_output = options.pc_trace()?;
+    let cpu_backend = resolved.configuration.cpu_backend();
+    let policy =
+        options.execution_policy(trace_output.is_some() || cpu_backend == RunCpuBackend::Dynarmic);
     let request = boot::application::Startup {
         update: options.files.update.clone(),
+        boot_rom: None,
         plan: options.application_plan.clone(),
         card_image: card.image,
+        card_medium: None,
         card_files: card.files,
+        nor: None,
+        profile_header: None,
         second_card: options.cards.sd_card_2.as_ref().map(Boot::card),
         camera_settings: options.settings.clone(),
         discovery: run.discovery,
         quantum: run.quantum,
+        execution_policy: policy,
     };
     let instructions = run.instruction_limit;
     let duration = Boot::duration(run.seconds, "seconds")?;
@@ -1449,10 +1474,6 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     } else {
         boot::host::parse_power_inputs(&options.actions.power.join(","))?
     });
-    let trace_output = options.pc_trace();
-    let cpu_backend = resolved.configuration.cpu_backend();
-    let policy =
-        options.execution_policy(trace_output.is_some() || cpu_backend == RunCpuBackend::Dynarmic);
     let mut patches = boot::patch::Schedule::from_path(options.path(&run.patch).as_deref(), &[])?;
     let scene = options
         .scene
@@ -1515,15 +1536,14 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
         snapshot.restore(session)?;
     }
     session.board.set_execution_policy(policy)?;
-    let mut awaited = boot::host::AwaitedPositions::new(
-        boot::host::schedule_positions(
-            session,
-            &resolved.reference,
+    let mut positions = {
+        let now = session.board.now();
+        boot::host::PendingPositions::new(
+            now,
             started.ticks_per_second,
             &options.actions.positions,
-        )?,
-        &resolved.reference,
-    )?;
+        )?
+    };
     session.board.install_discovery_callee_stubs(&stubs)?;
     let trace = trace_output
         .as_ref()
@@ -1546,7 +1566,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     let status_period =
         status.map(|duration| boot::host::duration_ticks(duration, started.ticks_per_second));
     let mut next_status = status_period.map(|_| start);
-    let mut next_frame = output.as_ref().map(|_| start);
+    let mut next_frame = (output.is_some() || screenshot.is_some()).then_some(start);
     let mut sequences = BTreeMap::new();
     let mut state = started.run_with(instructions, duration, |board| {
         let (counts, now) = board.progress();
@@ -1631,11 +1651,11 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             board.board.adc_input(channel, sample)?;
             adc_events.pop_front();
         }
-        let next_awaited = {
-            let boot::application::Board::Shared(session) = &mut board.board;
-            awaited.apply(session, &resolved.reference, board.ticks_per_second)?
-        };
         let next_patch = patches.advance(&board.board, now, start, board.ticks_per_second)?;
+        let next_position = {
+            let boot::application::Board::Shared(session) = &mut board.board;
+            positions.advance(session, &resolved.reference, board.ticks_per_second, now)?
+        };
         if let Some(loaded) = &mut loaded_mod {
             loaded.advance(&board.board, now, &stubbed)?;
         }
@@ -1656,26 +1676,26 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
                 .map(|period| now.saturating_add(period));
         }
         if next_frame.is_some_and(|at| at <= now) {
-            frames.capture(
-                output.as_deref().unwrap(),
-                board.display_frames(),
-                &mut sequences,
-            )?;
+            if let Some(directory) = output.as_deref() {
+                frames.capture(directory, board.display_frames(), &mut sequences)?;
+            }
             next_frame = Some(now.saturating_add((board.ticks_per_second / 30).max(1)));
+            // Ask for the frame the displays present before the next capture.
+            board.request_scanouts();
         }
         Ok(next_status
             .into_iter()
             .chain(next_frame)
             .chain(next_patch)
+            .chain(next_position)
             .chain(next_key)
             .chain(next_power)
             .chain(next_picture)
             .chain(next_adc)
-            .chain(next_awaited)
             .chain(next_usb)
             .min())
     })?;
-    awaited.finish()?;
+    positions.finish()?;
     if let Some(directory) = &output {
         frames.capture(directory, started.display_frames(), &mut sequences)?;
         frames.finish()?;
@@ -1741,6 +1761,9 @@ fn run_window(mut options: Boot) -> Result<Outcome, String> {
         update: options.files.update.clone(),
         boot_rom: options.files.boot_rom.clone(),
         nand: options.camera_path(&options.camera.nand_image),
+        nor: None,
+        profile_header: None,
+        card_medium: None,
         settings: None,
         camera: emulator::settings_camera(&options.library, &options.resolved)
             .map_err(|error| error.to_string())?,
@@ -1765,6 +1788,7 @@ fn run_window(mut options: Boot) -> Result<Outcome, String> {
             .access_point
             .clone()
             .map(serde_json::Value::Object),
+        phone: options.camera.phone.clone().map(serde_json::Value::Object),
         lens: None,
     };
     let selection = options.resolved.reference.clone();
@@ -1842,13 +1866,14 @@ fn run_open(arguments: Arguments) -> Result<Outcome, String> {
     });
     if arguments.gui {
         let selection = opened.resolved.reference.clone();
+        let power_cycle = opened.xp4_power_cycle();
+        let mut live = fujimod_emulator_gui::Live::new(opened.into_camera(), selection);
+        if let Some(reopen) = power_cycle {
+            live = live.with_power_cycle(reopen);
+        }
         let room = fujimod_emulator_gui::Room::loopback()?;
         let mut window = session_window(&room.endpoint().url)?;
-        let served = fujimod_emulator_gui::serve(
-            fujimod_emulator_gui::Live::new(opened.into_camera(), selection),
-            room,
-            &mut || window.open(),
-        )?;
+        let served = fujimod_emulator_gui::serve(live, room, &mut || window.open())?;
         window.wait()?;
         report["window"] = served;
     }
@@ -2031,6 +2056,8 @@ mod tests {
                 "trace.bin",
                 "--trace-limit",
                 "10",
+                "--symbols",
+                "symbols.json",
                 "--mod",
                 "a",
                 "--mod",
@@ -2052,13 +2079,18 @@ mod tests {
             boot.run.trace,
             Some(TraceFlags {
                 path: "trace.bin".into(),
-                limit: Some(10)
+                limit: Some(10),
+                skip: None,
+                symbols: Some("symbols.json".into()),
             })
         );
         assert_eq!(boot.run.mods, ["a", "b"]);
         assert!(boot.run.discovery);
         assert!(parse_command(args(&["boot", "--camera", "a", "--seconds", "-1"])).is_err());
         assert!(parse_command(args(&["boot", "--camera", "a", "--trace-limit", "3"])).is_err());
+        assert!(parse_command(args(&["boot", "--camera", "a", "--trace-skip", "3"])).is_err());
+        assert!(parse_command(args(&["boot", "--camera", "a", "--symbols", "s.json"])).is_err());
+        assert!(parse_command(args(&["open", "--camera", "a", "--symbols", "s.json"])).is_err());
         assert!(
             parse_command(args(&[
                 "boot", "--camera", "a", "--output", "x", "--output", "y"

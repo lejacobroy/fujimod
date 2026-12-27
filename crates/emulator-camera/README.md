@@ -46,7 +46,9 @@ body, and the body's description is the hardware.
   storage slots (`storage_slots` in `body.json`). Each is `present`,
   `write_protected` and one of `files` (by full path on the card), `directory`
   or `image`. An omitted `sd_card` is one blank card. A slot the body lacks is
-  refused, naming the body's slots.
+  refused, naming the body's slots. `write_protected` sets the SD card's lock
+  switch, which only the slot reads: the firmware is told, and what it writes
+  anyway is stored.
 - `date`, `scene` and `engine` can override run inputs. The `boot` default
   is `stock` and the description's `execution_policy` defaults to `exact`.
 
@@ -79,9 +81,10 @@ REC values, the stock code that must stay intact and the settle time). An XP4
 or X-Processor Pro application starts from its generated application startup
 record (`application-startup.generated.json`: the placed images by offset and
 encoding in the update, entry registers and labels, the boot-information block
-and the NOR contents) unless the description names an `application_plan`. A
-firmware that declares no REC readiness facts is built and returned before its
-first instruction, saying so; the caller runs it.
+and the NOR contents) unless the description names an `application_plan`.
+`scripts/emulator/application_plan.py` writes one that starts in the stock RAM
+loader, from an official update. A firmware that declares no REC readiness facts
+is built and returned before its first instruction, saying so; the caller runs it.
 
 ## What a run configuration still holds
 

@@ -208,16 +208,29 @@ fn xt5_431_startup_is_the_stock_selector_startup() {
     assert_eq!(stock.transfer_clock_divider, Some(4));
     assert!(stock.ram_edits.iter().all(|e| !e.what.is_empty()));
     assert!(stock.cleared.iter().all(|c| !c.what.is_empty()));
-    // No other bundled recipe names one, except the X-H2 5.30's and 5.33's (their SD card starts
-    // also run the stock setup, card-handoff.toml), the GFX100RF 1.14's (the same startup on a
-    // reset stage that decodes section 6 in a shared routine), the X-S20 3.30's, and the
-    // GFX100 II 2.50's (which booted a real body with this stock-selector startup), and the
-    // X100VI 1.31's (beside its card-resident setup).
+    // X-T5 4.32's reset stage and stock setup are the 4.31 bytes, so its startup is the same.
+    let later = Recipe::bundled("xt5-432").unwrap().unwrap();
+    let later = later.xp5.as_ref().unwrap().stock_selector.as_ref().unwrap();
+    let later_edits: Vec<_> = later
+        .ram_edits
+        .iter()
+        .map(|e| (e.address, e.old, e.new))
+        .collect();
+    assert_eq!(later_edits, edits);
+    let later_cleared: Vec<_> = later.cleared.iter().map(|c| (c.address, c.size)).collect();
+    assert_eq!(later_cleared, cleared);
+    assert_eq!(later.transfer_clock_divider, stock.transfer_clock_divider);
+    // No other bundled recipe names one, except the X-T5 4.32's above, the X-H2 5.30's and 5.33's
+    // (their SD card starts also run the stock setup, card-handoff.toml), the GFX100RF 1.14's (the
+    // same startup on a reset stage that decodes section 6 in a shared routine), the X-S20 3.30's,
+    // and the GFX100 II 2.50's (which booted a real body with this stock-selector startup), and
+    // the X100VI 1.31's (beside its card-resident setup).
     let catalog = fujimod_catalog::ReferenceCatalog::bundled().unwrap();
     for id in catalog.firmware_ids().filter(|id| {
         !matches!(
             *id,
             "xt5-431"
+                | "xt5-432"
                 | "xh2-530"
                 | "xh2-533"
                 | "gfx100rf-114"
@@ -347,6 +360,43 @@ fn recipes_declare_a_stock_stack_exactly_when_it_lies_inside_the_copied_setup() 
     );
 }
 
+/// Three things an X-T1 needed before a card built here started it.
+#[test]
+fn xt1_card_reads_at_default_speed_and_starts_from_a_battery_insert() {
+    let recipe = Recipe::bundled("xt1-552").unwrap().unwrap();
+    // The ROM writes header +0x33c bits 15:8 to SD0's clock control: clock = 47.3 MHz / 2N, or 47.3 MHz for 0.
+    // It never switches the card to high speed, so the card allows 25 MHz.
+    let divider = recipe
+        .packaging
+        .unwrap()
+        .edits
+        .into_iter()
+        .find(|e| e.address == 0x33c)
+        .unwrap();
+    assert_eq!((divider.old, divider.new), (0x8000_0000, 0x8000_0200));
+    assert!(47_300_000 / (2 * (divider.new >> 8 & 0xff)) <= 25_000_000);
+    let status = availability("xt1-552").unwrap();
+    assert_eq!(
+        status.output_filenames,
+        ["ffsys.bin", "ffboot.bin", "ffmain.bin", "FWUP0005.DAT"]
+    );
+    // The OS powers off unless its start reason (0x87c434, checked at 0x86f560) is the power switch.
+    let edits = recipe.plan.unwrap().edits;
+    assert_eq!(
+        edits
+            .iter()
+            .filter(|e| [0x87c434, 0x86f7f0].contains(&e.address))
+            .count(),
+        2
+    );
+    // The kernel clears its trace ring (0xf26a0..0x112694) at startup: nothing the OS calls later may live there.
+    assert!(
+        edits
+            .iter()
+            .all(|e| !(0xf26a0..0x112694).contains(&e.address))
+    );
+}
+
 #[test]
 fn xm5_has_a_bundled_startup_recipe() {
     let recipe = Recipe::bundled("xm5-130").unwrap().unwrap();
@@ -403,6 +453,8 @@ fn recipes_match_catalog_identities_and_generation() {
             );
             continue;
         }
+        // README, "Startup indication": every full-system card lights the LED, XP5 cards too.
+        assert!(status.system_startup_lamp, "startup lamp for {id}");
         assert_eq!(
             serde_json::to_value(status.sd_boot_combination).unwrap(),
             selected

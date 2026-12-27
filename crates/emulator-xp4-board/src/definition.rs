@@ -34,6 +34,8 @@ pub struct Definition {
     /// Optional fixed-window size in ticks for parallel interactive execution.
     #[serde(default)]
     pub parallel_windows: Option<u64>,
+    #[serde(default)]
+    pub power_switch: Option<serde_json::Value>,
     /// Physically addressed RAM ranges where device access observes data-cache maintenance.
     #[serde(default)]
     pub coherent_ranges: Option<fujimod_emulator_cpu_unicorn::aprofile::CoherenceOptions>,
@@ -112,6 +114,9 @@ pub struct Definition {
     /// Absolute addresses of write-only bank command words.
     #[serde(default)]
     pub bank_command_registers: Vec<u64>,
+    /// Absolute address of the main power-hold output word (writing 0 powers off).
+    #[serde(default)]
+    pub power_hold_register: Option<u64>,
     /// Optional unmeasured delay for the single-word XP4 request acknowledgment.
     #[serde(default)]
     pub request_acknowledgment_ticks: Option<u64>,
@@ -151,12 +156,20 @@ pub struct Definition {
     /// `xpp_storage`, `xpp_reset_gates` and the GPIO banks.
     #[serde(default)]
     pub xpp_lens: Option<XppLens>,
+    /// In-body stabilizer controller on a second X-Processor Pro serial
+    /// port, sharing the lens's word-frame and read-session link.
+    #[serde(default)]
+    pub xpp_stabilizer: Option<XppStabilizer>,
     /// Shutter motor and position sensors on the GPIO banks.
     #[serde(default)]
     pub xpp_shutter: Option<XppShutter>,
     /// Keys on external interrupt lines: (line, bank, pin) and the poll period.
     #[serde(default)]
     pub xpp_key_lines: Option<XppKeyLines>,
+    /// Stepper-motor driver on an X-Processor Pro serial port; requires
+    /// `xpp_reset_gates` and the GPIO banks.
+    #[serde(default)]
+    pub xpp_stepper: Option<XppStepper>,
     #[serde(default)]
     pub xpp_display_frames: Option<XppDisplayFrames>,
     #[serde(default)]
@@ -314,6 +327,13 @@ pub struct Definition {
     /// Completion line of the sensor unit's command at +0x404.
     #[serde(default)]
     pub imaging_unit_irq: Option<u32>,
+    /// A GPIO pad (bank, pin) through which the firmware holds the declared
+    /// `imaging` sensor's read-out: while the pad is a GPIO (function 0) with
+    /// its output latch high, frames end with no end-of-frame timing line
+    /// (see `fujimod_emulator_sensor_input::sensor::Sensor::set_readout_held`).
+    /// Absent by default. X-T3 5.11: pad 4.5.
+    #[serde(default)]
+    pub imaging_readout_hold: Option<(u8, u8)>,
     /// The declared `imaging` sensor's frames of one readout last as long as
     /// the sensor command block's timing generator programs (see
     /// `fujimod_emulator_sensor_input::sensor::GeneratorTiming`); absent by
@@ -414,6 +434,19 @@ pub struct ImagingFrameTiming {
     pub shutter_register: u16,
     pub clock_hz: u64,
     pub ticks_per_second: u64,
+    /// Frames that a display's frame starts.
+    #[serde(default)]
+    pub display_sync: Option<DisplaySync>,
+}
+
+/// See [`ImagingFrameTiming::display_sync`]: a generator frame of `lines` lines waits for the
+/// frame of the display controller at `display`, whose frames last `frame_ticks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplaySync {
+    pub lines: u16,
+    pub display: u64,
+    pub frame_ticks: u64,
 }
 
 impl ImagingFrameTiming {
@@ -425,10 +458,12 @@ impl ImagingFrameTiming {
             return Err("Imaging frame timing needs a sensor clock and a tick rate".into());
         }
         Ok(fujimod_emulator_sensor_input::sensor::GeneratorTiming {
-            readout: self.readout,
+            readouts: vec![self.readout],
             shutter: self.shutter_register,
             clock_hz: self.clock_hz,
             ticks_per_second: self.ticks_per_second,
+            display_synced_lines: self.display_sync.map(|sync| sync.lines),
+            front: None,
         })
     }
 }
@@ -472,14 +507,19 @@ pub struct SensorExposure {
 }
 
 /// A command dial whose quadrature phases drive a countdown timer channel's
-/// count inputs, the host's name for it, and the time between its edges.
+/// count inputs, the host's name for it, the time between its edges, and
+/// whether its increase step counts the channel down.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CountdownDial {
     pub name: String,
+    #[serde(default)]
+    pub node: Option<String>,
     pub channel: usize,
     pub phase_ticks: u64,
     pub rest_phase: u8,
+    #[serde(default)]
+    pub increase_counts_down: bool,
 }
 
 /// One command dial read as two ADC channels (phase bit 1 on the first): the
@@ -671,6 +711,10 @@ pub enum TimerLayout {
 pub struct XppBatteryGauge {
     pub port: u64,
     pub registers: Vec<(u8, u16)>,
+    /// Optional chip select as (bank, pin, active high); the gauge answers
+    /// only while that output reads active.
+    #[serde(default)]
+    pub select: Option<(usize, usize, bool)>,
 }
 
 /// Register-file peer on one X-Processor Pro serial port: (register, value)
@@ -705,6 +749,22 @@ pub struct XppLens {
     pub poll_ticks: u64,
 }
 
+/// In-body stabilizer controller behind one X-Processor Pro serial port:
+/// its power output, ready pad, external interrupt line and declared delays.
+/// It shares the lens's word-frame link but has no information page.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XppStabilizer {
+    pub port: u64,
+    pub replies: Vec<(u32, u16)>,
+    pub power: (usize, usize, usize),
+    pub ready: (usize, usize),
+    pub line: usize,
+    pub ready_ticks: u64,
+    pub release_ticks: u64,
+    pub poll_ticks: u64,
+}
+
 /// Shutter: the motor pins' mode register (bank, register) and pins, the
 /// sensor inputs (bank, pin), their external interrupt line, the sensor
 /// levels in the order the motor reaches them and the declared ticks.
@@ -718,6 +778,31 @@ pub struct XppShutter {
     pub positions: Vec<Vec<bool>>,
     pub step_ticks: u64,
     pub poll_ticks: u64,
+}
+
+/// Stepper-motor driver: its serial port, the step period and its motors.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XppStepper {
+    pub port: u64,
+    pub step_ticks: u64,
+    pub motors: Vec<XppStepperMotor>,
+}
+
+/// One driver motor: its command nibble, the busy pad (bank, pin, line) and
+/// the sensor pad (bank, pin, line) with the steps between its changes.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XppStepperMotor {
+    pub command: u16,
+    #[serde(default)]
+    pub busy: Option<(usize, usize, usize)>,
+    #[serde(default)]
+    pub sensor: Option<(usize, usize, usize, u64)>,
+    /// Home sensor pad (bank, pin, line), the position at which it rises and
+    /// the lower position below which it falls.
+    #[serde(default)]
+    pub home: Option<(usize, usize, usize, i64, i64)>,
 }
 
 /// Keys whose GPIO inputs also reach external interrupt lines.
@@ -974,6 +1059,8 @@ impl GicInitial {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ByteI2c {
+    #[serde(default)]
+    pub node: Option<String>,
     pub base: u64,
     pub irq: u32,
     pub profile: fujimod_emulator_xp4_io::i2c::Profile,

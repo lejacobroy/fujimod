@@ -1,4 +1,5 @@
 //! Shared imaging session. Register only explicit owner-fragment windows.
+use fujimod_emulator_devices::BusView;
 use fujimod_emulator_devices::graph::DeviceGraph;
 use fujimod_emulator_devices::graph::DeviceWindow;
 use fujimod_emulator_sensor_input::statistics;
@@ -85,11 +86,10 @@ pub fn register_all(
         [window] => Some(*window),
         _ => return Err("more than one imaging-sensor window".into()),
     };
-    // The sensor chip's gates and decoded readout are the body's image-sensor part, which the
-    // catalog puts on the imaging-sensor window (`read_gate`, `standby_gate`,
-    // `frame_timing_readout` and `frame_timing_line_ns`). An option left out is a gate the
-    // chip does not have, or a readout whose frames keep the stand-in periods of the receiver
-    // and preview windows.
+    // The sensor chip's gates and timed readouts are the body's image-sensor part, which the
+    // catalog puts on the imaging-sensor window (`read_gate`, `standby_gate` and
+    // `generator_timing_*`). An option left out is a gate the chip does not have, or readouts
+    // whose frames keep the stand-in periods of the receiver and preview windows.
     let gates = match sensor_window {
         Some(w) => sensor::Gates {
             read: sensor_gate(&w.options, "read_gate")?,
@@ -116,19 +116,12 @@ pub fn register_all(
     // sensor unit run word +0x404 on the REC exit. Its raise condition is INFERRED, see
     // `Sensor::with_unit_done_interrupt`.
     .with_unit_done_interrupt(168);
-    // Frame timing of the decoded sensor readout (sensor::FrameTiming or sensor::GeneratorTiming).
+    // Frame timing of the decoded sensor readouts (sensor::GeneratorTiming).
     let sensor = match sensor_window {
         Some(w) => {
-            let has_frame_timing = w.options.contains_key("frame_timing_readout")
-                || w.options.contains_key("frame_timing_line_ns");
-            let has_generator_timing = w.options.contains_key("generator_timing_readout")
+            let has_generator_timing = w.options.contains_key("generator_timing_readouts")
                 || w.options.contains_key("generator_timing_shutter")
                 || w.options.contains_key("generator_timing_clock_hz");
-            if has_frame_timing && has_generator_timing {
-                return Err(
-                    "imaging-sensor cannot combine frame_timing and generator_timing".into(),
-                );
-            }
             let number = |key: &str, max: u64| {
                 w.options
                     .get(key)
@@ -139,17 +132,28 @@ pub fn register_all(
                         format!("imaging-sensor {key} must be a positive bounded integer")
                     })
             };
-            if has_frame_timing {
-                sensor.with_frame_timing(sensor::FrameTiming {
-                    readout: number("frame_timing_readout", 0xff)? as u8,
-                    line_ticks: number("frame_timing_line_ns", 1_000_000)?,
-                })
-            } else if has_generator_timing {
+            if has_generator_timing {
+                let readouts = w
+                    .options
+                    .get("generator_timing_readouts")
+                    .cloned()
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or("imaging-sensor generator_timing_readouts must be a list of bytes")?;
                 sensor.with_generator_timing(sensor::GeneratorTiming {
-                    readout: number("generator_timing_readout", 0xff)? as u8,
+                    readouts,
                     shutter: number("generator_timing_shutter", 0xffff)? as u16,
                     clock_hz: number("generator_timing_clock_hz", 1_000_000_000)?,
                     ticks_per_second: 1_000_000_000,
+                    // X-T5 4.32 programs 65500 lines (table 0x36d9fb8) in the live view modes
+                    // whose generator takes an outer synchronization (bit 12 of their entry in
+                    // table 0x36dcde0; 0x303c150 writes it to +0x18c), and in no other live view
+                    // mode. What gives it is not modelled: those frames keep the stand-in.
+                    display_synced_lines: Some(65_500),
+                    front: w
+                        .options
+                        .contains_key("generator_timing_front")
+                        .then(|| number("generator_timing_front", 0xffff).map(|n| n as u16))
+                        .transpose()?,
                 })
             } else {
                 sensor
@@ -273,7 +277,12 @@ pub fn register_all(
                             error_irqs,
                             output_channels,
                             timing_output,
-                            timing_without_link: false,
+                            // X-S20 3.30: switching to the viewfinder with no eye at it puts the
+                            // sensor in standby (register 0 bit 0) and stops the links, but leaves
+                            // the timing generator running (+0x184 bit 0, written by 0x01357fe0)
+                            // and the frame timing enabled (+0x140 = 7). Live view then waits for
+                            // the frame-start callback 0x0307b2e0 and never starts without it.
+                            timing_without_link: true,
                             control: slvs::Control {
                                 run_mask: 0x11,
                                 run_value: 0x11,
@@ -517,7 +526,8 @@ pub fn register_all(
                 number("frame_period_us")?,
                 u8::try_from(number("source_luma")?).map_err(|e| e.to_string())?,
             )?
-            .with_exposure(sensor.exposure()),
+            .with_exposure(sensor.exposure())
+            .with_frame_clock(sensor.clone()),
             _ => work::Work::resize(w.base, number("completion_us")?)?,
         };
         let work = if retain_words(&w.options)? {
@@ -550,6 +560,38 @@ pub fn register_all(
             device
         };
         bus.register(w.base, w.size, Box::new(device))?;
+    }
+    Ok(())
+}
+
+/// Whether the window's block moves still picture data between memory buffers: the RAW writer
+/// (the sensor link's receiver), RIFP, RESZ, RZL2, the advanced-filter scaler and MIX. The input
+/// block (`imaging-preview`) is not one: it writes the statistics banks, which are boot SRAM.
+fn moves_still_pictures(window: &DeviceWindow) -> bool {
+    matches!(
+        window.kind.as_str(),
+        "imaging-receiver"
+            | "imaging-rifp"
+            | "imaging-resz"
+            | "imaging-rzl2"
+            | "imaging-filter-scaler"
+    ) || window.base == fujimod_emulator_xp5_imaging::imaging::mix::MIX_BASE
+}
+
+/// Give the still picture blocks their own view of the bus.
+pub(crate) fn assign_bus_view(
+    graph: &mut DeviceGraph,
+    windows: &[DeviceWindow],
+    view: BusView,
+) -> Result<(), String> {
+    let mut assigned = false;
+    for window in windows.iter().filter(|window| moves_still_pictures(window)) {
+        let device = graph.at(window.base)?;
+        graph.assign_bus_view(device, view)?;
+        assigned = true;
+    }
+    if !assigned {
+        return Err("imaging RAM needs an imaging block".into());
     }
     Ok(())
 }
@@ -631,6 +673,7 @@ fn still_optical_black(options: &toml::Table) -> Result<(u32, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fujimod_emulator_devices::{Cx, test_host::recording::RecordingHost};
 
     #[test]
     fn the_still_optical_black_follows_the_sensor_option() {
@@ -672,6 +715,67 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Only the blocks that move still picture data get the view; the input block, whose DMA
+    /// fills the statistics banks in boot SRAM, and the display keep the board's memory map.
+    #[test]
+    fn the_bus_view_goes_to_the_still_picture_blocks_only() {
+        let resolved =
+            fujimod_catalog_resolution::ResolvedConfiguration::bundled("xh2s-730").unwrap();
+        let mut windows =
+            crate::boot::device_windows(&resolved, &crate::boot::catalog_dram(&resolved)).unwrap();
+        let Some(fujimod_catalog_configuration::RunScene::Xp5(scene)) =
+            &resolved.configuration.scene
+        else {
+            panic!("the run has an XP5 scene");
+        };
+        crate::boot::apply_run_scene(&resolved, &mut windows, scene, 1_000_000_000).unwrap();
+        windows.retain(|window| {
+            window.kind.starts_with("imaging-") && window.kind != "imaging-fcnv"
+                || window.kind == "movdc"
+        });
+        let pins = fujimod_emulator_devices::xp5::pins::Pins::shared();
+        let mut graph = DeviceGraph::new();
+        register_all(&mut graph, &windows, &pins, None).unwrap();
+        assert!(graph.nodes.iter().all(|node| node.bus_view.is_none()));
+        let view = BusView::new(0xf000_0000, 0x1000_0000, 0x2_0000_0000).unwrap();
+        assign_bus_view(&mut graph, &windows, view).unwrap();
+        let mut bases = graph
+            .nodes
+            .iter()
+            .filter(|node| node.bus_view == Some(view))
+            .map(|node| node.mappings[0].base)
+            .collect::<Vec<_>>();
+        bases.sort_unstable();
+        assert_eq!(
+            bases,
+            [
+                0xff94_0000, // sensor link receivers
+                0xff94_1000,
+                0xff98_3000, // filter scaler
+                0xff98_4000, // RZL2
+                0xffd0_2000, // RIFP
+                0xffd0_c000, // RESZ
+            ]
+        );
+        let preview = graph.at(0xff97_4000).unwrap();
+        assert!(graph.nodes[preview].bus_view.is_none());
+        assert!(assign_bus_view(&mut graph, &[], view).is_err());
+    }
+
+    #[test]
+    fn mix_is_a_still_picture_block_and_other_completion_stubs_are_not() {
+        let resolved =
+            fujimod_catalog_resolution::ResolvedConfiguration::bundled("xh2s-730").unwrap();
+        let windows =
+            crate::boot::device_windows(&resolved, &crate::boot::catalog_dram(&resolved)).unwrap();
+        let stubs = windows
+            .iter()
+            .filter(|window| window.kind == "completion-stub" && moves_still_pictures(window))
+            .map(|window| window.base)
+            .collect::<Vec<_>>();
+        assert_eq!(stubs, [0xffd2_2000]);
     }
 
     /// A statistics window marked `ram` registers no device over the guest's RAM; an unmarked
@@ -739,5 +843,99 @@ mod tests {
         let mut moved = windows[0].clone();
         moved.base = 0xff984000;
         assert!(register_all(&mut DeviceGraph::new(), &[moved], &pins, None).is_err());
+    }
+
+    /// X-S20 3.30 switches to the viewfinder with no eye at it: the sensor sleeps and the links
+    /// stop, but the timing generator runs (+0x184, 0x01357fe0) and live view waits for its frame
+    /// starts (+0x144 bits 0 and 1). Without the generator no frame starts.
+    #[test]
+    fn the_timing_generator_starts_frames_without_a_streaming_sensor() {
+        const SENSOR: u64 = 0xff948000;
+        for running in [true, false] {
+            let mut windows = crate::boot::xt5_windows(&["imaging-sensor", "imaging-receiver"]);
+            for window in windows.iter_mut().filter(|w| w.kind == "imaging-receiver") {
+                window
+                    .options
+                    .insert("frame_period_us".into(), toml::Value::Integer(33333));
+            }
+            let pins = fujimod_emulator_devices::xp5::pins::Pins::shared();
+            let mut graph = DeviceGraph::new();
+            register_all(&mut graph, &windows, &pins, None).unwrap();
+            let sensor = graph.at(SENSOR).unwrap();
+            let receiver = graph.at(0xff940000).unwrap();
+            let mut host = RecordingHost::default();
+            for (offset, value) in [(0x140, 7), (0x188, 0), (0x184, u64::from(running))] {
+                graph.nodes[sensor].device.write(
+                    &mut Cx::new(&mut host, 0, 0, sensor),
+                    SENSOR + offset,
+                    4,
+                    value,
+                );
+            }
+            let deadline = graph.nodes[receiver].device.next_deadline(host.now);
+            assert_eq!(deadline.is_some(), running);
+            graph.nodes[receiver]
+                .device
+                .advance(&mut Cx::new(&mut host, 0, 0, receiver));
+            if let Some(frame) = graph.nodes[receiver].device.next_deadline(host.now) {
+                host.now = frame;
+            }
+            graph.nodes[receiver]
+                .device
+                .advance(&mut Cx::new(&mut host, 0, 0, receiver));
+            let pending = graph.nodes[sensor].device.read(
+                &mut Cx::new(&mut host, 0, 0, sensor),
+                SENSOR + 0x144,
+                4,
+            );
+            assert_eq!(pending, if running { 3 } else { 0 });
+        }
+    }
+
+    /// The live view output completes with the receiver's frames, also while the sensor sleeps and
+    /// only the timing generator runs. X-T5 4.32 live view, readout 35: 65500 lines are no frame
+    /// length, so these frames last the receiver's period.
+    #[test]
+    fn the_live_view_output_follows_the_frames_of_the_receiver() {
+        let kinds = ["imaging-sensor", "imaging-receiver", "movdc"];
+        let mut windows = crate::boot::xt5_windows(&kinds);
+        for (kind, key, value) in [
+            ("imaging-receiver", "frame_period_us", 33_333),
+            ("movdc", "frame_period_us", 20_000),
+            ("movdc", "source_luma", 128),
+        ] {
+            for window in windows.iter_mut().filter(|w| w.kind == kind) {
+                let value = toml::Value::Integer(value);
+                window.options.insert(key.into(), value);
+            }
+        }
+        let pins = fujimod_emulator_devices::xp5::pins::Pins::shared();
+        let mut graph = DeviceGraph::new();
+        register_all(&mut graph, &windows, &pins, None).unwrap();
+        // Sensor register 0x01 = 35 and shutter line 0x18 = 64, sent at 0x204.
+        let mut host = RecordingHost {
+            ram: vec![0x81, 0, 1, 35, 0, 0, 0, 0, 0x81, 0, 0x18, 64, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let [sensor, receiver, output] = [0xff948000, 0xff940000, 0xff970000];
+        let mut at = |now, base, writes: &[(u64, u64)]| {
+            host.now = now;
+            let node = graph.at(base).unwrap();
+            let device = &mut graph.nodes[node].device;
+            let mut cx = Cx::new(&mut host, 0, 0, node);
+            for (offset, value) in writes {
+                device.write(&mut cx, base + offset, 4, *value);
+            }
+            device.advance(&mut cx);
+            assert!(cx.refusal().is_none());
+            device.next_deadline(now)
+        };
+        at(0, sensor, &[(0x194, 65_500), (0x198, 228), (0x184, 1)]);
+        let sent = at(0, sensor, &[(0x208, 0x10402), (0x218, 8), (0x204, 1)]).unwrap();
+        at(sent, sensor, &[]);
+        let start = at(sent, receiver, &[]).unwrap();
+        assert_eq!(start, sent + 33_333_000);
+        let end = at(start, receiver, &[]).unwrap();
+        assert_eq!(at(start, output, &[(4, 1)]), Some(end + 33_333_001));
     }
 }

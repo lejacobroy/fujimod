@@ -41,9 +41,9 @@ use std::sync::{Arc, Mutex};
 
 /// Register window size in bytes.
 pub const WINDOW: u64 = 0x1000;
-const WORDS: [u64; 22] = [
-    0x08, 0x14, 0x1c, 0x20, 0x6c, 0x70, 0x88, 0x8c, 0x9c, 0x100, 0x10c, 0x110, 0x118, 0x11c, 0x200,
-    0x204, 0x208, 0x218, 0x21c, 0x220, 0x224, 0x228,
+const WORDS: [u64; 26] = [
+    0x08, 0x14, 0x1c, 0x20, 0x24, 0x6c, 0x70, 0x88, 0x8c, 0x9c, 0xc4, 0xcc, 0x100, 0x10c, 0x110,
+    0x118, 0x11c, 0x200, 0x204, 0x208, 0x218, 0x21c, 0x220, 0x224, 0x228, 0x2c4,
 ];
 /// X-T2 4.41 (USB 3.0) start-up 0x157d41c also sets +0x11c bit 10 and drives a
 /// request/acknowledge PHY register port: +0x110 bits 25:10 carry a 16-bit
@@ -66,6 +66,11 @@ const PHY_WRITE: u32 = 1 << 27;
 const PHY_STROBES: u32 = PHY_ADDRESS_STROBE | PHY_DATA_STROBE | PHY_READ | PHY_WRITE;
 const PHY_ACK: u32 = 1 << 16;
 const PHY_PAYLOAD_SHIFT: u32 = 10;
+// X100F 2.12 handler 0x152c020 pulses this active-low reset through
+// 0x152c7fc after the 0xfffe0000 job. There is no in-block status clear.
+const WINDOW_RESETS: u64 = 0x24;
+const WINDOW_RESET: u32 = 1 << 12;
+pub(crate) const WINDOW_IRQ: u32 = 145;
 const SD_RESETS: u64 = 0x1c;
 const SD_CHANNELS: usize = 3;
 const SD_FIRST_BIT: u32 = 18;
@@ -134,7 +139,8 @@ impl ExternalLines {
         self.0.lock().unwrap().polarity = polarity;
         self.update(cx);
     }
-    fn levels(&self) -> u32 {
+    /// Asserted lines, bit n for line n.
+    pub(crate) fn levels(&self) -> u32 {
         self.0.lock().unwrap().levels
     }
     fn restore(&self, polarity: u32, levels: u32) {
@@ -292,6 +298,12 @@ impl Device for Gates {
             let old = self.words.get(&offset).copied().unwrap_or(0);
             self.phy.port(old, value);
         }
+        if offset == WINDOW_RESETS
+            && value & WINDOW_RESET == 0
+            && self.words.get(&offset).copied().unwrap_or(0) & WINDOW_RESET != 0
+        {
+            cx.set_irq(WINDOW_IRQ, false);
+        }
         if offset == SD_RESETS {
             let old = self.words.get(&offset).copied().unwrap_or(0);
             for (channel, line) in self.sd.iter().enumerate() {
@@ -400,6 +412,33 @@ mod tests {
         assert_eq!(line.count(), 1);
         assert_eq!(read(&mut gates, &mut h, BASE + 0x14), 0x400000);
         assert!(gates.sd_reset(3).is_err());
+    }
+
+    #[test]
+    fn reset_gate_words_found_by_the_strict_boot_read_back_their_last_write() {
+        let mut gates = Gates::new(BASE).unwrap();
+        let mut h = TestHost::new();
+        // Reads of +0xc4 after a write of 0x1001 stopped the strict boot.
+        // The register is only read back; the gate it controls is not modeled.
+        for (offset, value) in [
+            (0x24, 0x1000),
+            (0xc4, 0x1001),
+            (0xcc, 0x1ceb180),
+            (0x2c4, 0x20),
+        ] {
+            write(&mut gates, &mut h, BASE + offset, value);
+            let mut cx = h.cx();
+            assert_eq!(gates.read(&mut cx, BASE + offset, 4), u64::from(value));
+            assert!(!cx.is_unmodeled());
+        }
+        let saved = gates.save();
+        let mut other = Gates::new(BASE).unwrap();
+        other.restore(&saved).unwrap();
+        assert_eq!(read(&mut other, &mut h, BASE + 0xc4), 0x1001);
+        // Other offsets in the window stay unmapped.
+        let mut cx = h.cx();
+        gates.read(&mut cx, BASE + 0xc8, 4);
+        assert!(cx.is_unmodeled());
     }
 
     #[test]

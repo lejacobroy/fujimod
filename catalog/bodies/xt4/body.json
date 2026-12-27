@@ -287,10 +287,15 @@
         "optical_black_level": 512
       },
       "xp4_sensor_frame_timing": {
-        "basis": "X-T4 2.12 4K 23.98P recording. The sensor runs from the timing generator of the sensor command block: each time the firmware sets a sensor mode it writes the frame length in lines at +0x194 (bits 15..0) and the line length in sensor clocks at +0x198 (bits 15..0), and repeats both in a second bank at +0x1a0. At the record start it selects sensor readout 0 (register 0x01 = 0; 5 in movie live view, 11 in still live view) and writes 7176 lines of 418 clocks. Movie live view writes 5744 lines of 418 clocks, which at 72 MHz is the 29.988 frames a second of the firmware's sensor mode table at 0x266a680 (row 31). 7176 lines of 418 clocks at 72 MHz last 41.66 ms: 24.00 frames a second, 0.1 % from the recording's 24000/1001. The still read-out also selects readout 0, with a shutter line (registers 0x18 low, 0x19 high; 0x24176cc) of 1: the mechanical shutter times it, so it keeps the stand-in period, as do the other readouts. With the stand-in 59.94 Hz period the emulated record captured 59 frames in its first second, filled the 58-entry frame list before its first second of sound was complete and halted the camera. The generator words are the firmware's writes, read in emulation; the 72 MHz clock is the mode table's, not measured.",
+        "basis": "X-T4 2.12 4K 23.98P recording. The sensor runs from the timing generator of the sensor command block: each time the firmware sets a sensor mode it writes the frame length in lines at +0x194 (bits 15..0) and the line length in sensor clocks at +0x198 (bits 15..0), and repeats both in a second bank at +0x1a0. At the record start it selects sensor readout 0 (register 0x01 = 0; 5 in movie live view, 11 in still live view) and writes 7176 lines of 418 clocks. Movie live view writes 5744 lines of 418 clocks, which at 72 MHz is the 29.988 frames a second of the firmware's sensor mode table at 0x266a680 (row 31). 7176 lines of 418 clocks at 72 MHz last 41.66 ms: 24.00 frames a second, 0.1 % from the recording's 24000/1001. The still read-out also selects readout 0, with a shutter line (registers 0x18 low, 0x19 high; 0x24176cc) of 1: the mechanical shutter times it, so it keeps the stand-in period, as do the other readouts. With the stand-in 59.94 Hz period the emulated record captured 59 frames in its first second, filled the 58-entry frame list before its first second of sound was complete and halted the camera. The generator words are the firmware's writes, read in emulation; the 72 MHz clock is the mode table's, not measured. In still live view the firmware writes 65500 lines of 418 clocks (+0x194 = 0x2ffdc), which would last 380 ms, against the 59.94 frames a second that its line-length switch at +0x190 is computed for (2520 lines of 418 clocks and 352 of 420 are 1201200 clocks, 16.683 ms). A frame that long is taken to be a limit, with each frame started by a trigger (+0x18c = 0x10101). display_sync: the firmware's own rear screen frame is 900900 ticks of 54 MHz (table 0x1604724), and it starts its live view refresh timer (interval timer channel 1, GIC 58) from that screen's frame interrupt, for the frame less a lead of 800 us (0x012381e4). The sensor's frames of the same length must then keep one phase to that screen for a finished frame to be ready at each refresh. That the trigger is the screen's vertical blanking is an assumption, not measured; the viewfinder's frame is not declared.",
         "readout": 0,
         "shutter_register": 24,
-        "clock_hz": 72000000
+        "clock_hz": 72000000,
+        "display_sync": {
+          "lines": 65500,
+          "display": "lcdc1",
+          "frame_ticks": 900900
+        }
       },
       "gpio_interrupts": {
         "basis": "Stabilizer ready pad 0.4 on two level-sensitive interrupt inputs: GIC 171 is asserted while the pad is low (the controller has booted after its reset release) and GIC 155 while it is high (the controller has answered the first frame of its link). The camera waits on each in turn while it opens the link. Shutter button: key scanner rows 4 and 5 of X-T4 2.12 (table 0x0172c034) are interrupt-kind inputs on GPIO 0.0 (S1) and 0.1 (S2). The running firmware enables GIC lines 167 and 168, the X-T3 shutter lines; in a strict run each row reads pressed while its pad is held low with the pad routed to that line, and released again after. Each line is asserted while its pad is low. Lens ready pad 15.1 on two level-sensitive interrupt inputs, as rows 0x6f to 0x72 of the X-T4 2.12 interrupt source table (0x015836bc) name them: GIC 182 is asserted while the pad is low (handler 0x011e2ae0) and GIC 166 while it is high (handler 0x011e2aac); both handlers read pad 15.1. After it powers the lens the camera starts a timeout and waits for line 166 (0x011ef898); when the line never comes it powers the lens off and starts over. The lens mount declares line 182; this route adds line 166.",
@@ -379,18 +384,13 @@
               "14": 2065,
               "17": 32512,
               "2": 9761,
-              "29": 65535,
               "3": 684,
-              "30": 65535,
               "31": 0,
               "32": 0,
               "33": 0,
               "34": 0,
-              "35": 0,
-              "36": 0,
               "37": 0,
               "38": 0,
-              "39": 3,
               "4": 0,
               "47": 2200,
               "48": 1672,
@@ -412,9 +412,35 @@
               31,
               32,
               33,
-              34,
-              39
-            ]
+              34
+            ],
+            "rtc": {
+              "commit_value": 514,
+              "control": 39,
+              "initial_control": 0,
+              "initial_seconds": 0,
+              "read_high": 36,
+              "read_low": 35,
+              "retained_valid_mask": 1,
+              "stage_high": 30,
+              "stage_low": 29,
+              "initial_staged_word": 65535,
+              "strobe": {
+                "clear_from_ticks": 9721,
+                "mask": 512,
+                "set_through_ticks": 9720
+              },
+              "ticks_per_second": 54000000,
+              "valid_mask": 2,
+              "retained_commit_group": [
+                31,
+                32,
+                33,
+                34
+              ],
+              "stage_readback": true,
+              "idempotent_retained_commit": true
+            }
           }
         },
         "2": {
@@ -436,6 +462,22 @@
             "ready": {
               "pin": 4,
               "port": 0
+            },
+            "loader": {
+              "basis": "Virtual, unmeasured peer for the stabilizer's block loader, read from the X-T4 2.12 firmware; no X-T4 stabilizer was observed. The link routines are the X-S10 3.11's word for word apart from branch targets, addresses and log line numbers: read command 0xc0 (0x011f7af4), start command 0xa0 (0x011f7600), block-count frames 0x18/0xc8/0xc9 (0x011f8c34), write and read packets (0x011fb2b8, 0x011fb3b8), their completion and sum checks (0x011fa0c8, 0x011fa168, 0x011f9470) and the ready wait (0x011f6374, 0x011f6580).",
+              "block_bytes": 2048,
+              "boot_ticks": 540000,
+              "busy_ticks": 54000,
+              "erased": 255,
+              "read_command": 192,
+              "read_regions": {
+                "4": 671744
+              },
+              "write_commands": [
+                24,
+                200,
+                201
+              ]
             },
             "reset": {
               "pin": 6,

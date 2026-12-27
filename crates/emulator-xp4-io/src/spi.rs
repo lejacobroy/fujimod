@@ -87,6 +87,22 @@ pub trait Input: Send {
     ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensZoomRing + 'static)> {
         None
     }
+    /// A mount that lets the host remove and fit a lens while running.
+    fn lens_mount(
+        &self,
+    ) -> Option<&(dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        None
+    }
+    fn lens_mount_mut(
+        &mut self,
+    ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        None
+    }
+    /// Snapshot the 16-byte battery-backed profile header (power registers 48..=55),
+    /// if this SPI peer holds one.
+    fn retained_profile_header(&self) -> Option<[u8; 16]> {
+        None
+    }
 }
 /// A configured controller whose external peer has no qualified reply.
 pub struct UnmodeledPeer;
@@ -207,6 +223,9 @@ impl Spi {
     /// Forward `Input::set_input` to the part behind this controller.
     pub fn set_input(&mut self, register: u8, value: u16) -> Result<bool, String> {
         self.input.set_input(register, value)
+    }
+    pub fn retained_profile_header(&self) -> Option<[u8; 16]> {
+        self.input.retained_profile_header()
     }
     pub fn new(base: u64, input: Box<dyn Input>) -> Self {
         Self {
@@ -676,6 +695,16 @@ impl Device for Spi {
         &mut self,
     ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensZoomRing + 'static)> {
         self.input.lens_zoom_ring_mut()
+    }
+    fn lens_mount(
+        &self,
+    ) -> Option<&(dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        self.input.lens_mount()
+    }
+    fn lens_mount_mut(
+        &mut self,
+    ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        self.input.lens_mount_mut()
     }
     fn projected_value_until(
         &self,

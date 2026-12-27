@@ -2584,6 +2584,7 @@ dependencies = [
  "fujimod-catalog-remote",
  "fujimod-catalog-resolution",
  "fujimod-catalog-run-inputs",
+ "fujimod-catalog-wiring",
  "fujimod-emulator-boot",
  "fujimod-emulator-controls",
  "fujimod-emulator-cpu",
@@ -2739,6 +2740,19 @@ dependencies = [
  "wasm-bindgen",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "fujimod-emulator-esp32c5"
+version = "0.1.0"
+dependencies = [
+ "fujimod-emulator-cpu",
+ "fujimod-emulator-cpu-unicorn",
+ "fujimod-emulator-devices",
+ "fujimod-emulator-exr2-boot-serial",
+ "fujimod-emulator-exr2-plan",
+ "fujimod-emulator-parts-io",
+ "fujimod-workspace-hack",
 ]
 
 [[package]]
@@ -3092,8 +3106,10 @@ dependencies = [
  "fujimod-catalog",
  "fujimod-emulator-boot",
  "fujimod-emulator-controls",
+ "fujimod-emulator-cpu",
  "fujimod-emulator-devices",
  "fujimod-emulator-session",
+ "fujimod-emulator-xp4-display",
  "fujimod-usb",
  "fujimod-usb-proxy",
  "fujimod-webrtc",

@@ -46,6 +46,11 @@ typedef struct DynarmicCallbacks {
     bool (*guard_transfer)(void*, uint32_t, uint32_t);
     void (*guard_thumb_transfer)(void*, uint32_t, uint32_t);
     bool (*exclusive_fast)(void*, uint32_t, uint32_t, uint32_t, uint32_t*);
+    bool (*sev_fast)(void*);
+    bool (*wfe_fast)(void*);
+    bool (*fpexc_fast)(void*, uint32_t, uint32_t, uint32_t*);
+    bool (*dcache_mva_fast)(void*, uint32_t, uint32_t);
+    bool (*irq_pending)(void*);
     DynarmicMProfileRegisters mprofile_registers;
     bool (*read_code)(void*, uint32_t, uint32_t*);
     uint64_t (*read)(void*, uint32_t, uint32_t);

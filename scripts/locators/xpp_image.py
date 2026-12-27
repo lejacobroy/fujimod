@@ -19,6 +19,7 @@ import hashlib
 import struct
 import subprocess
 from pathlib import Path
+from typing import cast
 
 ROOT = Path(__file__).resolve().parents[2]
 DECOMPRESS = ROOT / "target/release/fujimod-decompress"
@@ -41,7 +42,9 @@ class Image:
         dat = update.read_bytes()
         self.sha256 = hashlib.sha256(dat).hexdigest()
         nor = bytes(byte ^ 0xFF for byte in dat[NOR_OFFSET:])
-        rows_pointer, overlay_pointer = struct.unpack_from("<2I", nor, TABLE)
+        rows_pointer, overlay_pointer = cast(
+            tuple[int, int], struct.unpack_from("<2I", nor, TABLE)
+        )
         page = rows_pointer - ROWS_IN_PAGE
 
         def table(pointer: int) -> int:

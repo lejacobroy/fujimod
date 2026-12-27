@@ -355,18 +355,20 @@ pub fn build_at_epoch(
     }
     windows.extend(fixed);
     // DRAM the bus masters address above the processors' DRAM space, where
-    // the physical map holds no device or memory. No processor maps it. One
-    // backing holds every span; it sits above the bus limit, so it does not
-    // alias the on-chip memories that share these bus addresses.
+    // the physical map holds no memory. No processor maps it. The processors'
+    // device windows do not hide it: bus masters reach memory only, and the
+    // X-T4's FILM SIMULATION BKT buffer runs from 0xf8d10000 across the still
+    // DSP's windows. One backing holds every span; it sits above the bus
+    // limit, so it does not alias the on-chip memories that share these bus
+    // addresses.
     let bus_spans = match bus_dram {
         Some((start, limit)) => {
-            let occupied: Vec<(u64, u64)> = graph
+            let memories: Vec<(u64, u64)> = graph
                 .ram
                 .iter()
                 .map(|ram| (ram.base, ram.base + ram.size as u64))
-                .chain(windows.iter().copied())
                 .collect();
-            let spans = bus_dram_spans(start, limit, &occupied)?;
+            let spans = bus_dram_spans(start, limit, &memories)?;
             let mut physical = limit;
             for &(address, end) in &spans {
                 let size =
@@ -478,10 +480,6 @@ pub fn build_at_epoch(
         && graph.supports_parallel_windows()
     {
         factory_options = factory_options.with_parallel_windows(ticks)?;
-        #[cfg(not(target_os = "emscripten"))]
-        {
-            factory_options = factory_options.with_overlapping_settlement(true);
-        }
     }
     let mut board = graph.build(
         factory_options,
@@ -981,6 +979,38 @@ pub fn set_power_input(
     Err(format!("No XP4 serial part declares input word {register}"))
 }
 
+/// Snapshot the 16-byte battery-backed profile header (registers 48..=55) from
+/// the XP4 power controller so a cold power cycle preserves the active NOR
+/// settings journal pointer.
+pub fn power_profile_header(
+    session: &fujimod_emulator_session::Session,
+) -> Result<Option<[u8; 16]>, String> {
+    let mut spis: Vec<usize> = session
+        .nodes
+        .iter()
+        .filter(|(name, _)| name.starts_with("xp4-spi"))
+        .map(|(_, &id)| id)
+        .collect();
+    spis.sort_unstable();
+    spis.dedup();
+    for node in spis {
+        let header = session
+            .board
+            .with_device::<Connected<fujimod_emulator_xp4_io::spi::Spi>, _>(node, |spi| {
+                Ok::<_, String>(
+                    spi.0
+                        .lock()
+                        .map_err(|_| "XP4 SPI lock poisoned")?
+                        .retained_profile_header(),
+                )
+            })??;
+        if header.is_some() {
+            return Ok(header);
+        }
+    }
+    Ok(None)
+}
+
 /// Reset NOR program observation, refusing unsettled commands.
 pub fn reset_nor_program_coverage(
     session: &mut fujimod_emulator_session::Session,
@@ -1181,14 +1211,14 @@ mod tests {
     use fujimod_emulator_devices::test_host::{TestHost, write};
 
     /// The X-T4's DRAM above its 0xf0000000 processor space reaches the bus
-    /// around the flash window, the device pages and the on-chip memories;
-    /// partly covered pages stay with the device.
+    /// around the memories that share its addresses; partly covered pages
+    /// stay with the memory.
     #[test]
-    fn bus_dram_spans_skip_every_device_and_memory_page() {
+    fn bus_dram_spans_skip_every_memory_page() {
         let occupied = [
             (0, 0xf000_0000),
             (0xf000_0000, 0xf800_0000),
-            (0xfa00_0010, 0xfa00_0020),
+            (0xfe00_0010, 0xfe00_0020),
             (0xff50_0000, 0xff50_5000),
             (0xffff_1000, 0xffff_3000),
             (0x1_2000_0000, 0x1_3000_0000),
@@ -1197,8 +1227,8 @@ mod tests {
         assert_eq!(
             spans,
             [
-                (0xf800_0000, 0xfa00_0000),
-                (0xfa00_1000, 0xff50_0000),
+                (0xf800_0000, 0xfe00_0000),
+                (0xfe00_1000, 0xff50_0000),
                 (0xff50_5000, 0xffff_1000),
                 (0xffff_3000, 0x1_0000_0000),
             ]

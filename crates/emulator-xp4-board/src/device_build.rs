@@ -37,6 +37,7 @@ pub(crate) fn build(
         unknown_spi_inputs,
         control_requests,
         bank_command_registers,
+        power_hold_register,
         request_acknowledgment_ticks,
         xp4_functional_system_control,
         storage_geometry,
@@ -49,8 +50,10 @@ pub(crate) fn build(
         xpp_battery_gauge,
         xpp_idle_serial,
         xpp_lens,
+        xpp_stabilizer,
         xpp_shutter,
         xpp_key_lines,
+        xpp_stepper,
         xpp_display_frames,
         xpp_adc,
         xpp_display_outputs,
@@ -93,6 +96,7 @@ pub(crate) fn build(
         imaging,
         imaging_frame_start_pulse,
         imaging_unit_irq,
+        imaging_readout_hold,
         imaging_frame_timing,
         sensor_single_read_descriptor,
         imaging_still_scene,
@@ -147,6 +151,17 @@ pub(crate) fn build(
         }
         Some(_) => {
             return Err("The X-Processor Pro lens needs its storage PL330 and reset gates".into());
+        }
+        None => None,
+    };
+    let xpp_stabilizer_link = match &xpp_stabilizer {
+        Some(stabilizer) if xpp_storage.is_some() && xpp_reset_gates.is_some() => {
+            Some(fujimod_emulator_xpp::lens::LensLink::new(stabilizer.port)?)
+        }
+        Some(_) => {
+            return Err(
+                "The X-Processor Pro stabilizer needs its storage PL330 and reset gates".into(),
+            );
         }
         None => None,
     };
@@ -229,6 +244,7 @@ pub(crate) fn build(
         let mut devices = devices::Devices::empty();
         let windows = lens_link
             .iter()
+            .chain(xpp_stabilizer_link.iter())
             .map(|link| {
                 std::sync::Arc::new(link.clone())
                     as std::sync::Arc<dyn fujimod_emulator_ip_arm::pl330::Source>
@@ -293,7 +309,7 @@ pub(crate) fn build(
     };
     let mut battery_gauge = match xpp_battery_gauge {
         Some(peer) if xpp_serial.contains(&peer.port) => {
-            Some((peer.port, peer.registers.into_iter().collect()))
+            Some((peer.port, peer.registers.into_iter().collect(), peer.select))
         }
         Some(_) => {
             return Err("X-Processor Pro battery gauge needs a declared serial port".to_owned());
@@ -302,8 +318,9 @@ pub(crate) fn build(
     };
     let peers = [
         sub_cpu.as_ref().map(|(port, _)| *port),
-        battery_gauge.as_ref().map(|(port, _)| *port),
+        battery_gauge.as_ref().map(|(port, _, _)| *port),
         xpp_lens.as_ref().map(|lens| lens.port),
+        xpp_stabilizer.as_ref().map(|peer| peer.port),
     ];
     if xpp_idle_serial
         .iter()
@@ -485,24 +502,37 @@ pub(crate) fn build(
             .xpp_display_frames(frames.irqs, frames.period_ticks, frames.timing)?;
     }
     for base in xpp_serial {
-        if xpp_lens.as_ref().is_some_and(|lens| lens.port == base) {
+        if xpp_lens.as_ref().is_some_and(|lens| lens.port == base)
+            || xpp_stabilizer
+                .as_ref()
+                .is_some_and(|peer| peer.port == base)
+        {
+            continue;
+        }
+        if xpp_stepper
+            .as_ref()
+            .is_some_and(|stepper| stepper.port == base)
+        {
             continue;
         }
         use fujimod_emulator_xpp::serial::Peer;
+        let mut gauge_select = None;
         let peer = match (&sub_cpu, &battery_gauge) {
-            (Some((sub_port, _)), Some((gauge_port, _)))
+            (Some((sub_port, _)), Some((gauge_port, _, _)))
                 if *sub_port == base && *gauge_port == base =>
             {
                 Peer::RegistersAndFrames {
                     registers: sub_cpu.take().map(|(_, r)| r).unwrap_or_default(),
-                    frames: battery_gauge.take().map(|(_, r)| r).unwrap_or_default(),
+                    frames: battery_gauge.take().map(|(_, r, _)| r).unwrap_or_default(),
                 }
             }
             (Some((port, _)), _) if *port == base => {
                 Peer::Registers(sub_cpu.take().map(|(_, r)| r).unwrap_or_default())
             }
-            (_, Some((port, _))) if *port == base => {
-                Peer::Frames(battery_gauge.take().map(|(_, r)| r).unwrap_or_default())
+            (_, Some((port, _, _))) if *port == base => {
+                let (_, registers, select) = battery_gauge.take().unwrap();
+                gauge_select = select;
+                Peer::Frames(registers)
             }
             _ if xpp_idle_serial.contains(&base) => Peer::Idle,
             _ => Peer::None,
@@ -519,7 +549,7 @@ pub(crate) fn build(
         }
         devices
             .get_or_insert_with(devices::Devices::empty)
-            .xpp_serial(base, peer, clock, replies)?;
+            .xpp_serial(base, peer, clock, replies, gauge_select)?;
     }
     if battery_gauge.is_some() {
         return Err("X-Processor Pro battery gauge shares its serial port".to_owned());
@@ -542,8 +572,20 @@ pub(crate) fn build(
     if imaging_unit_irq.is_some() && imaging.is_none() {
         return Err("An imaging unit completion interrupt requires the imaging wiring".into());
     }
+    if imaging_readout_hold.is_some() && (imaging.is_none() || gpio.is_none()) {
+        return Err("An imaging read-out hold requires the imaging and GPIO wiring".into());
+    }
     if imaging_frame_timing.is_some() && imaging.is_none() {
         return Err("Imaging frame timing requires the imaging wiring".into());
+    }
+    let display_sync = imaging_frame_timing.and_then(|t| t.display_sync);
+    if let Some(sync) = display_sync
+        && !lcdc.iter().any(|&(base, ..)| base == sync.display)
+    {
+        return Err(format!(
+            "The sensor's display sync names {:#x}, which is no declared LCDC",
+            sync.display
+        ));
     }
     let frame_timing = imaging_frame_timing.map(|t| t.generator()).transpose()?;
     if imaging_still_scene.is_some() && imaging.is_none() {
@@ -603,6 +645,9 @@ pub(crate) fn build(
             layout.as_deref(),
             video.as_deref(),
             overlay.as_deref(),
+            display_sync
+                .filter(|sync| sync.display == base)
+                .map(|sync| sync.frame_ticks),
         )?;
     }
     if let Some(lens) = &xp4_lens_link {
@@ -618,6 +663,11 @@ pub(crate) fn build(
     } else if !gpio_interrupts.is_empty() || gpio_pad_readback.is_some() {
         return Err("GPIO interrupts or pad readback require GPIO wiring".into());
     }
+    if let Some((port, pin)) = imaging_readout_hold {
+        devices
+            .get_or_insert_with(devices::Devices::empty)
+            .imaging_readout_hold(port.into(), pin.into())?;
+    }
     if let Some(keys) = xpp_key_lines {
         let lines = external_lines
             .clone()
@@ -626,10 +676,25 @@ pub(crate) fn build(
             .get_or_insert_with(devices::Devices::empty)
             .xpp_key_lines(keys, lines)?;
     }
-    if let (Some(lens), Some(link), Some(lines)) = (xpp_lens, &lens_link, external_lines) {
+    if let Some(stepper) = xpp_stepper {
+        let lines = external_lines
+            .clone()
+            .ok_or("The stepper driver requires the reset and gate controls")?;
+        devices
+            .get_or_insert_with(devices::Devices::empty)
+            .xpp_stepper(stepper, lines)?;
+    }
+    if let (Some(lens), Some(link), Some(lines)) = (xpp_lens, &lens_link, external_lines.clone()) {
         devices
             .get_or_insert_with(devices::Devices::empty)
             .xpp_lens(lens, link, lines)?;
+    }
+    if let (Some(stabilizer), Some(link), Some(lines)) =
+        (xpp_stabilizer, &xpp_stabilizer_link, external_lines)
+    {
+        devices
+            .get_or_insert_with(devices::Devices::empty)
+            .xpp_stabilizer(stabilizer, link, lines)?;
     }
     if let Some(shutter) = xpp_shutter {
         devices
@@ -726,6 +791,11 @@ pub(crate) fn build(
         devices
             .get_or_insert_with(devices::Devices::empty)
             .bank_control(bank_command_registers)?;
+    }
+    if let Some(address) = power_hold_register {
+        devices
+            .get_or_insert_with(devices::Devices::empty)
+            .power_hold(address)?;
     }
     if !sd_clocks.is_empty() {
         if sd_clocks.iter().any(|(address, ticks)| {

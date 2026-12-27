@@ -1,7 +1,6 @@
 //! ARMv7-A cluster identity and architectural instruction boundaries.
 //! These inputs are processor wiring, independent of any guest program.
 use super::{Board, scalar, set};
-use fujimod_emulator_cpu::ExecutionPolicy;
 use fujimod_emulator_cpu::armv7a::exclusive_instruction;
 use fujimod_emulator_cpu::{Access, Cpu, Hint, Model, Register, arm, exclusive};
 
@@ -311,8 +310,7 @@ impl Board {
         self.cpu(core)?.set_armv7a_affinity(config.mpidr)?;
         self.cpu(core)?
             .set_armv7a_native_cbar(config.configuration_base, config.cycles_per_tick)?;
-        self.cpu(core)?
-            .set_armv7a_owner_exclusives(state.execution_policy == ExecutionPolicy::Exact)?;
+        self.cpu(core)?.set_armv7a_owner_exclusives(true)?;
         // Cortex-A7 exclusive reservation granule: 16 words.
         let owner = state
             .exclusive
@@ -321,13 +319,11 @@ impl Board {
             .register(64)?;
         self.cpu(core)?
             .set_armv7a_exclusive_context(state.exclusive.clone(), owner);
-        if state.execution_policy == ExecutionPolicy::Exact {
-            self.cpu(core)?
-                .set_armv7a_configuration_base(config.configuration_base);
-            let events = std::sync::Arc::new(fujimod_emulator_cpu::armv7a::SendEvents::default());
-            if self.cpu(core)?.set_armv7a_send_events(events.clone()) {
-                state.send_events[core] = Some(events);
-            }
+        self.cpu(core)?
+            .set_armv7a_configuration_base(config.configuration_base);
+        let events = std::sync::Arc::new(fujimod_emulator_cpu::armv7a::SendEvents::default());
+        if self.cpu(core)?.set_armv7a_send_events(events.clone()) {
+            state.send_events[core] = Some(events);
         }
         state.armv7a[core] = Some(Profile::new(config, owner));
         Ok(())
@@ -342,6 +338,7 @@ mod tests {
         factory,
     };
     use fujimod_catalog_configuration::RunEngine;
+    use fujimod_emulator_cpu::ExecutionPolicy;
     use serde_json::json;
 
     #[test]
@@ -516,6 +513,19 @@ mod tests {
         check_send_event("dynarmic");
     }
     #[test]
+    fn a_core_waiting_for_a_lock_runs_before_its_holder_takes_it_again() {
+        check_lock_handover("unicorn");
+    }
+    #[cfg(all(
+        feature = "dynarmic",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn a_dynarmic_core_waiting_for_a_lock_runs_before_its_holder_takes_it_again() {
+        check_lock_handover("dynarmic");
+    }
+    #[test]
     fn a_cbar_read_returns_the_wired_base_and_a_failed_condition_skips_it() {
         check_cbar_read("unicorn");
     }
@@ -584,10 +594,9 @@ mod tests {
         assert_eq!(word(4), 0x5a, "{backend}: the failed condition left r1");
         assert_eq!(board.instruction_counts(), [5], "{backend}");
     }
-    /// Core 0 sends events twice. The first finds no core waiting, so the
-    /// engine completes it and core 1's first WFE takes the latched event;
-    /// the second finds core 1 in its second WFE and wakes it.
-    fn check_send_event(backend: &str) {
+    /// Two exact Cortex-A7s with r2 = 0x3000 and a program each, at 0x1000 and
+    /// 0x2000.
+    fn two_cores(backend: &str, programs: [&[u32]; 2]) -> Board {
         let processors: Vec<_> = (0..2)
             .map(|core| {
                 json!({
@@ -626,22 +635,24 @@ mod tests {
                 )
                 .unwrap();
         }
-        let code = |words: &[u32]| {
-            words
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<_>>()
-        };
+        for (address, words) in [0x1000, 0x2000].into_iter().zip(programs) {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            board.write_physical(address, &code).unwrap();
+        }
+        board
+    }
+    /// Core 0 sends events twice. The first finds no core waiting, so the
+    /// engine completes it and core 1's first WFE takes the latched event;
+    /// the second finds core 1 in its second WFE and wakes it.
+    fn check_send_event(backend: &str) {
         // Core 0: SEV; SEV; B .  Core 1: WFE; WFE; ADD r3,r3,#1; STR r3,[r2]; B .
-        board
-            .write_physical(0x1000, &code(&[0xe320f004, 0xe320f004, 0xeafffffe]))
-            .unwrap();
-        board
-            .write_physical(
-                0x2000,
-                &code(&[0xe320f002, 0xe320f002, 0xe2833001, 0xe5823000, 0xeafffffe]),
-            )
-            .unwrap();
+        let mut board = two_cores(
+            backend,
+            [
+                &[0xe320f004, 0xe320f004, 0xeafffffe],
+                &[0xe320f002, 0xe320f002, 0xe2833001, 0xe5823000, 0xeafffffe],
+            ],
+        );
         let pc =
             |board: &Board, core: usize| scalar(board.cpu(core).unwrap(), Register::Pc).unwrap();
         board.run_core(0, 1, 10).unwrap();
@@ -661,6 +672,33 @@ mod tests {
             "{backend}: the SEV woke core 1"
         );
         assert_eq!(board.instruction_counts(), [2, 5], "{backend}");
+    }
+    /// Core 0 takes and releases a lock without pause, and each of its slices
+    /// ends while it holds the lock. Core 1 waits for the lock in WFE.
+    fn check_lock_handover(backend: &str) {
+        // Core 0: NOP; NOP; NOP; loop: STR r1,[r2]; STR r0,[r2]; SEV; B loop.
+        // Core 1: loop: LDR r3,[r2]; CMP r3,#0; WFENE; BNE loop; STR r2,[r2,#4]; B .
+        let mut board = two_cores(
+            backend,
+            [
+                &[
+                    0xe1a00000, 0xe1a00000, 0xe1a00000, 0xe5821000, 0xe5820000, 0xe320f004,
+                    0xeafffffb,
+                ],
+                &[
+                    0xe5923000, 0xe3530000, 0x1320f002, 0x1afffffb, 0xe5822004, 0xeafffffe,
+                ],
+            ],
+        );
+        set(board.cpu(0).unwrap(), arm::CORE[1], 1).unwrap();
+        board.run_for_instructions(400, 8).unwrap();
+        let mut bytes = [0; 4];
+        board.read_physical(0x3004, &mut bytes).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes),
+            0x3000,
+            "{backend}: core 1 never took the lock"
+        );
     }
     #[test]
     fn a_same_value_peer_store_fails_every_exclusive_width() {
@@ -818,6 +856,74 @@ mod tests {
             .unwrap();
         b.run_for_instructions(100, 10).unwrap();
         assert_eq!(b.read_register(0, arm::CORE[1]).unwrap(), 0);
+        assert_eq!(b.read_register(0, arm::CORE[4]).unwrap(), 0xdead_beef);
+        assert_eq!(
+            b.read_register(0, Register::Arm32(arm::Register::S(0)))
+                .unwrap(),
+            2
+        );
+        assert_eq!(b.read_register(0, arm::CORE[3]).unwrap(), 1);
+        assert_eq!(b.read_register(0, arm::CORE[2]).unwrap(), 2);
+        let entries = b.armv7a_exception_entries(0).unwrap();
+        assert_eq!(
+            (entries.undefined, entries.irq, entries.data_abort),
+            (1, 0, 0)
+        );
+    }
+    #[test]
+    fn disabled_thumb_vfp_enters_the_undefined_vector_two_bytes_on_and_the_handler_retries_it() {
+        let graph: factory::Graph = serde_json::from_value(json!({
+            "processors":[{"model":"cortex-a7","released":true,"mprofile":null,"rprofile":null,
+                "registers":[["Pc",0x1000],["Pstate",0xf3]]}],
+            "ram":[{"base":0,"size":0x2000}],
+            "mappings":[{"core":0,"address":0,"physical":0,"size":0x2000,"permissions":7}],
+            "dma_mappings":[{"address":0,"physical":0,"size":0x2000,"permissions":3}],
+            "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+        }))
+        .unwrap();
+        let mut b = graph
+            .build(
+                factory::Options::new(RunEngine::Unicorn)
+                    .with_translation_cache_size_bytes(1 << 20),
+                Bus::new(Mode::Strict),
+                None,
+            )
+            .unwrap();
+        b.configure_armv7a(
+            0,
+            Config {
+                mpidr: 0,
+                configuration_base: 0xffff0000,
+                cycles_per_tick: 1,
+                cache_sizes: None,
+            },
+        )
+        .unwrap();
+        let words = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        // Undefined vector: b 0x100.
+        b.write_physical(4, &words(&[0xea00003d])).unwrap();
+        // Enable CP10/CP11 in CPACR and FPEXC.EN, read S0 before the retry,
+        // change R0, count, then retry: subs pc, lr, #2.
+        b.write_physical(
+            0x100,
+            &words(&[
+                0xe3a0060f, 0xee010f50, 0xf57ff06f, 0xe3a00101, 0xeee80a10, 0xee104a10, 0xe3a00002,
+                0xe2833001, 0xe25ef002,
+            ]),
+        )
+        .unwrap();
+        // nop.w; vmov s0, r0; movs r2, #2; wfi, in Thumb state.
+        b.write_physical(0x1000, &words(&[0x8000f3af, 0x0a10ee00, 0xbf302202]))
+            .unwrap();
+        b.write_register(0, arm::CORE[0], 0x3f80_0000).unwrap();
+        b.write_register(0, Register::Arm32(arm::Register::S(0)), 0xdead_beef)
+            .unwrap();
+        b.run_for_instructions(100, 10).unwrap();
         assert_eq!(b.read_register(0, arm::CORE[4]).unwrap(), 0xdead_beef);
         assert_eq!(
             b.read_register(0, Register::Arm32(arm::Register::S(0)))

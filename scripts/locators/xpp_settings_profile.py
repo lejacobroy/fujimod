@@ -49,6 +49,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -146,7 +147,7 @@ def functions_building(image: Image, *addresses: int) -> set[int]:
         {entry(image, site) for site in movw_movt_sites(image, address)} - {None}
         for address in addresses
     ]
-    return set.intersection(*sets)
+    return cast(set[int], set.intersection(*sets))
 
 
 def runs(image: Image, starts: set[int], reader: int | None = None) -> dict[int, Run]:
@@ -177,8 +178,8 @@ def derive(
     reader: int,
     window: tuple[int, int, int, int],
     store: str,
-    describe: Callable[[dict, int], str],
-) -> list[dict]:
+    describe: Callable[[dict[str, Any], int], str],
+) -> list[dict[str, Any]]:
     """Fields of one store that follow the configuration, by probing each byte."""
     ram, record_offset, size, base = window
 
@@ -215,8 +216,8 @@ def derive(
                     f"{owner[address]:#x} and {offset:#x}"
                 )
             owner[address] = offset
-            answers[address] = column
-    fields: list[dict] = []
+            answers[address] = cast(list[int], column)
+    fields: list[dict[str, Any]] = []
     for address in sorted(owner):
         offset, column = owner[address], answers[address]
         target = record(address)
@@ -260,8 +261,8 @@ def derive(
     return fields
 
 
-def loader_text(start: int, store: str) -> Callable[[dict, int], str]:
-    def describe(field: dict, ram: int) -> str:
+def loader_text(start: int, store: str) -> Callable[[dict[str, Any], int], str]:
+    def describe(field: dict[str, Any], ram: int) -> str:
         source = field["source"]
         last = source["offset"] + field["bytes"] - 1
         span = (
@@ -279,7 +280,9 @@ def loader_text(start: int, store: str) -> Callable[[dict, int], str]:
     return describe
 
 
-def located(image: Image, record: dict) -> tuple[list[dict], list[dict]]:
+def located(
+    image: Image, record: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     profile = record["profile"]
     header = profile["header"]["address"]
     main = profile["records"]["main"]
@@ -330,12 +333,19 @@ def located(image: Image, record: dict) -> tuple[list[dict], list[dict]]:
     return derived, writer_fields(image, main, defaults)
 
 
-def writer_fields(image: Image, main: dict, defaults: int) -> list[dict]:
+def writer_fields(
+    image: Image, main: dict[str, Any], defaults: int
+) -> list[dict[str, Any]]:
     size = main["defaults"]["size"]
     movw_r2 = 0xE3002000 | ((size >> 12) << 16) | (size & 0xFFF)
-    starts = {
-        entry(image, site) for site in image.find_all(movw_r2.to_bytes(4, "little"), 4)
-    } - {None}
+    starts = cast(
+        set[int],
+        {
+            entry(image, site)
+            for site in image.find_all(movw_r2.to_bytes(4, "little"), 4)
+        }
+        - {None},
+    )
     end = main["defaults_offset"] + size
     writers = {}
     for start, run in runs(image, starts).items():
@@ -386,7 +396,9 @@ def writer_fields(image: Image, main: dict, defaults: int) -> list[dict]:
     return fields
 
 
-def merged(record: dict, derived: list[dict], stamp: list[dict]) -> dict:
+def merged(
+    record: dict[str, Any], derived: list[dict[str, Any]], stamp: list[dict[str, Any]]
+) -> dict[str, Any]:
     result = json.loads(json.dumps(record))
     profile = result["profile"]
     main = profile["records"]["main"]
@@ -402,11 +414,13 @@ def merged(record: dict, derived: list[dict], stamp: list[dict]) -> dict:
     return result
 
 
-def evaluate(profile: dict, configuration: dict[int, int]) -> dict:
+def evaluate(
+    profile: dict[str, Any], configuration: dict[int, int]
+) -> dict[tuple[str, int], int]:
     """(store, offset) -> byte for the derived fields and the writer's range."""
     main = profile["records"]["main"]
     end = main["defaults_offset"] + main["defaults"]["size"]
-    out = {}
+    out: dict[tuple[str, int], int] = {}
     for field in main["fields"]:
         for index, byte in enumerate(field["bytes"]):
             if end <= field["offset"] + index < main["parity_offset"]:
@@ -428,7 +442,7 @@ def evaluate(profile: dict, configuration: dict[int, int]) -> dict:
     return out
 
 
-def compare(checked: dict, fresh: dict) -> None:
+def compare(checked: dict[str, Any], fresh: dict[str, Any]) -> None:
     offsets = set()
     for profile in (checked, fresh):
         for field in profile["derived_fields"]:

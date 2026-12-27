@@ -242,6 +242,32 @@ impl<T: Device> fujimod_emulator_devices::capability::UsbPort for Connected<T> {
             .packet_bytes()
     }
 }
+/// The shared model's lens aperture ring, through its lock.
+impl<T: Device> fujimod_emulator_devices::capability::LensApertureRing for Connected<T> {
+    fn aperture_ring(&self) -> Result<u16, String> {
+        self.0
+            .lock()
+            .map_err(|_| "XP4 lens lock poisoned")?
+            .lens_aperture_ring()
+            .ok_or("XP4 device has no lens aperture ring")?
+            .aperture_ring()
+    }
+    fn set_aperture_ring(&mut self, f_tenths: u16) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|_| "XP4 lens lock poisoned")?
+            .lens_aperture_ring_mut()
+            .ok_or("XP4 device has no lens aperture ring")?
+            .set_aperture_ring(f_tenths)
+    }
+    fn aperture_ring_stops(&self) -> Option<Vec<u16>> {
+        self.0
+            .lock()
+            .ok()?
+            .lens_aperture_ring()?
+            .aperture_ring_stops()
+    }
+}
 impl<T: Device> Device for Connected<T> {
     fn name(&self) -> &'static str {
         self.0.lock().unwrap().name()
@@ -260,6 +286,18 @@ impl<T: Device> Device for Connected<T> {
     }
     fn serial_status_mut(&mut self) -> Option<&mut (dyn SerialStatus + 'static)> {
         self.0.lock().ok()?.serial_status_mut()?;
+        Some(self)
+    }
+    fn lens_aperture_ring(
+        &self,
+    ) -> Option<&(dyn fujimod_emulator_devices::capability::LensApertureRing + 'static)> {
+        self.0.lock().ok()?.lens_aperture_ring()?;
+        Some(self)
+    }
+    fn lens_aperture_ring_mut(
+        &mut self,
+    ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensApertureRing + 'static)> {
+        self.0.lock().ok()?.lens_aperture_ring_mut()?;
         Some(self)
     }
     fn analog_inputs(
@@ -392,6 +430,8 @@ pub struct Devices {
     windows: Vec<(u64, u64, usize)>,
     pins: Option<fujimod_emulator_ip::socionext::gpio::SharedPins>,
     dials: BTreeMap<String, fujimod_emulator_devices::parts::encoder_input::EncoderInput>,
+    dial_nodes: BTreeMap<String, String>,
+    declared_names: Vec<(String, usize)>,
     adc: Option<(usize, Arc<Mutex<Adc>>)>,
     xpp_adc: Option<Arc<Mutex<fujimod_emulator_xpp::adc::Converter>>>,
     usb: Option<Arc<Mutex<Dwc3>>>,
@@ -419,6 +459,40 @@ pub struct Devices {
     undeclared_pin_peers: bool,
     /// The declared imaging sensor, for engines that develop its pictures.
     sensor: Option<fujimod_emulator_sensor_input::sensor::Sensor>,
+    /// The display outputs' frame clocks, which a sensor programmed to wait for the display
+    /// starts its frames on.
+    display_clock: fujimod_emulator_sensor_input::sensor::DisplayFrameClock,
+}
+
+/// Follows the GPIO pad that holds the imaging sensor's read-out (see
+/// [`Devices::imaging_readout_hold`]).
+struct ReadoutHold {
+    sensor: fujimod_emulator_sensor_input::sensor::Sensor,
+    port: usize,
+    pin: usize,
+}
+
+impl ReadoutHold {
+    fn follow(&self, pins: &fujimod_emulator_ip::socionext::gpio::Pins) {
+        let function = pins.register(self.port, 3 + self.pin / 8) >> (self.pin % 8 * 2) & 3;
+        let high = pins.register(self.port, 0) & (1 << self.pin) != 0;
+        self.sensor.set_readout_held(function == 0 && high);
+    }
+}
+
+impl fujimod_emulator_ip::socionext::gpio::OutputWatcher for ReadoutHold {
+    fn output_changed(
+        &mut self,
+        pins: &mut fujimod_emulator_ip::socionext::gpio::Pins,
+        port: usize,
+        _bit: usize,
+        _high: bool,
+        _now: u64,
+    ) {
+        if port == self.port {
+            self.follow(pins);
+        }
+    }
 }
 
 impl Devices {
@@ -442,6 +516,9 @@ impl Devices {
             return Err("Overlapping byte I2C window".into());
         }
         let id = self.models.len();
+        if let Some(node) = input.node {
+            self.declared_names.push((node, id));
+        }
         self.windows
             .extend(ranges.into_iter().map(|(a, b)| (a, b, id)));
         self.models.push(Some(Box::new(model)));
@@ -489,6 +566,30 @@ impl Devices {
         }
         self.pins = Some(pins);
         self.gpio = Some(id);
+        Ok(())
+    }
+    /// The firmware holds the imaging sensor's read-out through GPIO pad
+    /// `pin` of bank `port`: while the pad is a GPIO (function 0, in the
+    /// two-bit function words +0x0c and +0x10) with its output latch (+0x00)
+    /// high, the sensor's frames end with no end-of-frame timing line (see
+    /// `fujimod_emulator_sensor_input::sensor::Sensor::set_readout_held`).
+    pub fn imaging_readout_hold(&mut self, port: usize, pin: usize) -> Result<(), String> {
+        if port >= 16 || pin >= 16 {
+            return Err("Invalid imaging read-out hold pad".into());
+        }
+        let sensor = self
+            .sensor
+            .clone()
+            .ok_or("An imaging read-out hold requires the imaging wiring")?;
+        let pins = self
+            .pins
+            .clone()
+            .ok_or("An imaging read-out hold requires GPIO wiring")?;
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(ReadoutHold { sensor, port, pin }));
+        let mut pins = pins.lock().unwrap();
+        hold.lock().unwrap().follow(&pins);
+        pins.watch(0, hold.clone());
+        pins.watch(3 + pin / 8, hold);
         Ok(())
     }
     pub fn temperature(&mut self, value: i32, ticks: u64) -> Result<(), String> {
@@ -711,6 +812,7 @@ impl Devices {
         layout: Option<&str>,
         video_layout: Option<&str>,
         overlay_layout: Option<&str>,
+        synced_frame_ticks: Option<u64>,
     ) -> Result<(), String> {
         if self
             .windows
@@ -738,8 +840,12 @@ impl Devices {
                 _ => return Err("Unsupported XP4 LCDC video layout".into()),
             },
         };
-        let model =
+        let mut model =
             fujimod_emulator_xp4_display::lcdc::Lcdc::new(base, pixel_ticks, irqs, layouts)?;
+        // The display whose frames start the sensor's.
+        if let Some(ticks) = synced_frame_ticks {
+            model = model.with_frame_clock(ticks, self.display_clock.clone())?;
+        }
         let id = self.models.len();
         self.models.push(Some(Box::new(model)));
         self.windows.push((base, base + 0x604, id));
@@ -832,6 +938,25 @@ impl Devices {
         self.models.push(Some(Box::new(model)));
         Ok(())
     }
+    pub fn power_hold(&mut self, address: u64) -> Result<(), String> {
+        let Some(end) = address.checked_add(4) else {
+            return Err("Invalid XP4 power hold window".into());
+        };
+        if end > 1u64 << 32
+            || self
+                .windows
+                .iter()
+                .any(|&(lo, hi, _)| address < hi && lo < end)
+        {
+            return Err("Invalid or overlapping XP4 power hold window".into());
+        }
+        let model = fujimod_emulator_xp4_system::power_hold::PowerHold::new(address)?;
+        let id = self.models.len();
+        self.windows.push((address, end, id));
+        self.models.push(Some(Box::new(model)));
+        self.deadline_inputs.insert(id, Vec::new());
+        Ok(())
+    }
     pub fn functional_system_control(
         &mut self,
         config: fujimod_emulator_xp4_system::system_control::Config,
@@ -919,6 +1044,7 @@ impl Devices {
                 channel: d.channel,
                 phase_ticks: d.phase_ticks,
                 rest_phase: d.rest_phase,
+                increase_counts_down: d.increase_counts_down,
             })
             .collect();
         let model = CountdownTimers::new(base, routes, &wiring)?;
@@ -932,6 +1058,9 @@ impl Devices {
                     .dial_input(d.channel)
                     .ok_or("Unwired XP4 countdown dial")?,
             );
+            if let Some(node) = &d.node {
+                self.dial_nodes.insert(d.name.clone(), node.clone());
+            }
         }
         let windows = model.windows();
         if windows
@@ -1362,7 +1491,8 @@ impl Devices {
             },
             period,
             active,
-        )?;
+        )?
+        .with_display_clock(self.display_clock.clone());
         let mut extra: Vec<(u64, u64, Box<dyn Device>)> = vec![];
         let has_input_buffer = ibuf.is_some();
         if let Some((base, irq, reset, sram, bank_size, scene)) = ibuf {
@@ -1653,6 +1783,78 @@ impl Devices {
                 graph.register_windows(mappings, model)?;
             }
         }
+        for (node, index) in self.declared_names {
+            names.insert(node, index);
+        }
+        for (dial_name, input) in self.dials {
+            struct CountdownDialDevice {
+                input: fujimod_emulator_devices::parts::encoder_input::EncoderInput,
+            }
+            impl fujimod_emulator_devices::capability::RotaryInput for CountdownDialDevice {
+                fn admit_edges(&self, now: u64, edges: i32) -> Result<(), String> {
+                    self.input.admit_edges(now, edges)
+                }
+                fn queue_edges(&mut self, now: u64, edges: i32) -> Result<(), String> {
+                    self.input.queue_edges(now, edges)
+                }
+            }
+            impl fujimod_emulator_devices::Device for CountdownDialDevice {
+                fn name(&self) -> &'static str {
+                    "xp4-countdown-dial"
+                }
+                fn rotary_input(
+                    &self,
+                ) -> Option<&(dyn fujimod_emulator_devices::capability::RotaryInput + 'static)>
+                {
+                    Some(self)
+                }
+                fn rotary_input_mut(
+                    &mut self,
+                ) -> Option<&mut (dyn fujimod_emulator_devices::capability::RotaryInput + 'static)>
+                {
+                    Some(self)
+                }
+                fn read(
+                    &mut self,
+                    cx: &mut fujimod_emulator_devices::Cx<'_>,
+                    _address: u64,
+                    _size: u8,
+                ) -> u64 {
+                    cx.fail("XP4 countdown dial has no MMIO window");
+                    0
+                }
+                fn write(
+                    &mut self,
+                    cx: &mut fujimod_emulator_devices::Cx<'_>,
+                    _address: u64,
+                    _size: u8,
+                    _value: u64,
+                ) {
+                    cx.fail("XP4 countdown dial has no MMIO window");
+                }
+                fn next_deadline(&self, _now: u64) -> Option<u64> {
+                    None
+                }
+                fn checkpoint(&self) -> Result<Checkpoint, String> {
+                    Checkpoint::encode(self.name(), &())
+                }
+                fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
+                    saved.decode::<()>(self.name())?;
+                    if !saved.children().is_empty() || !saved.blobs().is_empty() {
+                        return Err(
+                            "xp4-countdown-dial checkpoint has unexpected children or blobs".into(),
+                        );
+                    }
+                    Ok(())
+                }
+                fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+                    self.validate_checkpoint(saved)
+                }
+            }
+            let id = graph.attach(Box::new(CountdownDialDevice { input }));
+            let node = self.dial_nodes.remove(&dial_name).unwrap_or(dial_name);
+            names.insert(node, id);
+        }
         // XP4 models share state through ports they do not declare (the
         // serial-flash controller and its DMA, the imaging chain), and this
         // board re-checks every model's deadline after any device access,
@@ -1696,6 +1898,8 @@ impl Devices {
             windows: vec![],
             pins: None,
             dials: BTreeMap::new(),
+            dial_nodes: BTreeMap::new(),
+            declared_names: Vec::new(),
             adc: None,
             xpp_adc: None,
             usb: None,
@@ -1710,6 +1914,7 @@ impl Devices {
             pin_peers: Vec::new(),
             undeclared_pin_peers: false,
             sensor: None,
+            display_clock: Default::default(),
         }
     }
     pub fn io_groups(&mut self, base: u64) -> Result<(), String> {
@@ -1963,6 +2168,8 @@ impl Devices {
             models: vec![Some(Box::new(Connected(controller))), Some(Box::new(dma))],
             pins: None,
             dials: BTreeMap::new(),
+            dial_nodes: BTreeMap::new(),
+            declared_names: Vec::new(),
             adc: None,
             xpp_adc: None,
             usb: None,
@@ -1987,6 +2194,7 @@ impl Devices {
             pin_peers: Vec::new(),
             undeclared_pin_peers: false,
             sensor: None,
+            display_clock: Default::default(),
         };
         if let Some(panel) = panel {
             if [(0xfff30000, 0xfff300a4), (0xfff310a0, 0xfff310a4)]
@@ -2134,6 +2342,7 @@ impl Devices {
         peer: fujimod_emulator_xpp::serial::Peer,
         clock: Option<fujimod_emulator_xpp::serial::Clock>,
         replies: BTreeMap<u32, u32>,
+        select: Option<(usize, usize, bool)>,
     ) -> Result<(), String> {
         use fujimod_emulator_xpp::serial::{DiscoveryPort, REGISTERS};
         if self
@@ -2144,6 +2353,14 @@ impl Devices {
             return Err("Overlapping X-Processor Pro serial port".into());
         }
         let mut model = DiscoveryPort::attached(base, peer)?.with_replies(replies)?;
+        if let Some((port, pin, active_high)) = select {
+            let pins = self
+                .pins
+                .as_ref()
+                .ok_or("The serial select requires GPIO wiring")?
+                .clone();
+            model = model.with_select(pins, port, 0, pin, active_high)?;
+        }
         if let Some(clock) = clock {
             model = model.with_clock(clock)?;
         }
@@ -2351,6 +2568,59 @@ impl Devices {
         self.windows.push((base, base + REGISTERS, id));
         Ok(())
     }
+    /// An in-body stabilizer controller on a second serial port, sharing
+    /// `link` with the PL330 as the lens does.
+    pub fn xpp_stabilizer(
+        &mut self,
+        peer: crate::definition::XppStabilizer,
+        link: &fujimod_emulator_xpp::lens::LensLink,
+        lines: fujimod_emulator_xpp::resets::ExternalLines,
+    ) -> Result<(), String> {
+        use fujimod_emulator_xpp::lens::{LensPort, Profile, Timing, Wiring};
+        use fujimod_emulator_xpp::serial::REGISTERS;
+        let base = peer.port;
+        if self
+            .windows
+            .iter()
+            .any(|&(lo, hi, _)| base < hi && lo < base + REGISTERS)
+        {
+            return Err("Overlapping X-Processor Pro stabilizer port".into());
+        }
+        let pins = self
+            .pins
+            .as_ref()
+            .ok_or("The stabilizer requires GPIO wiring")?
+            .clone();
+        self.undeclared_pin_peers = true;
+        let model = LensPort::new(
+            link,
+            Profile {
+                // A read session answers header 0xffff (no pages), so the
+                // information page is never used.
+                page: vec![0],
+                replies: peer.replies.into_iter().collect(),
+            },
+            Timing {
+                ready: peer.ready_ticks,
+                release: peer.release_ticks,
+                drive: peer.ready_ticks,
+                poll: peer.poll_ticks,
+            },
+            Wiring {
+                base,
+                power: peer.power,
+                ready: peer.ready,
+                line: peer.line,
+                contacts: Vec::new(),
+            },
+            pins,
+            lines,
+        )?;
+        let id = self.models.len();
+        self.models.push(Some(Box::new(model)));
+        self.windows.push((base, base + REGISTERS, id));
+        Ok(())
+    }
     pub fn xpp_shutter(&mut self, shutter: crate::definition::XppShutter) -> Result<(), String> {
         use fujimod_emulator_xpp::shutter::{Shutter, Timing, Wiring};
         let pins = self
@@ -2374,6 +2644,58 @@ impl Devices {
             pins,
         )?;
         self.models.push(Some(Box::new(model)));
+        Ok(())
+    }
+    pub fn xpp_stepper(
+        &mut self,
+        stepper: crate::definition::XppStepper,
+        lines: fujimod_emulator_xpp::resets::ExternalLines,
+    ) -> Result<(), String> {
+        use fujimod_emulator_xpp::serial::REGISTERS;
+        use fujimod_emulator_xpp::stepper::{Motor, Pad, StepperPort, Timing, Wiring};
+        let base = stepper.port;
+        if self
+            .windows
+            .iter()
+            .any(|&(lo, hi, _)| base < hi && lo < base + REGISTERS)
+        {
+            return Err("Overlapping X-Processor Pro stepper driver port".into());
+        }
+        let pins = self
+            .pins
+            .as_ref()
+            .ok_or("The stepper driver requires GPIO wiring")?
+            .clone();
+        let pad = |(bank, pin, line): (usize, usize, usize)| Pad { bank, pin, line };
+        let model = StepperPort::new(
+            Wiring {
+                base,
+                motors: stepper
+                    .motors
+                    .into_iter()
+                    .map(|m| Motor {
+                        command: m.command,
+                        busy: m.busy.map(pad),
+                        sensor: m.sensor.map(|(b, p, l, n)| (pad((b, p, l)), n)),
+                        home: m.home.map(|(b, p, l, rise, fall)| {
+                            fujimod_emulator_xpp::stepper::Home {
+                                pad: pad((b, p, l)),
+                                rise,
+                                fall,
+                            }
+                        }),
+                    })
+                    .collect(),
+            },
+            Timing {
+                step: stepper.step_ticks,
+            },
+            pins,
+            lines,
+        )?;
+        let id = self.models.len();
+        self.models.push(Some(Box::new(model)));
+        self.windows.push((base, base + REGISTERS, id));
         Ok(())
     }
     pub fn xpp_key_lines(
@@ -2857,6 +3179,119 @@ mod imaging_admission_tests {
             .map(|(_, level)| *level)
             .collect()
     }
+    /// Rises of the end-of-frame line (timing[1] = 100) and of the frame start
+    /// pulse (101) while the sensor streams three frames, after `writes` to the
+    /// GPIO block (offset, value) set up the read-out hold pad 4.5 (bank 4 at
+    /// +0x100).
+    fn held_frame_lines(writes: &[(u64, u64)]) -> (usize, usize) {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        let mut devices = Devices::empty();
+        devices
+            .imaging(
+                map(None),
+                (100, 50, 10, 8),
+                (Some((0x59, 4)), Some((0, 1))),
+                None,
+                false,
+                Some(101),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        devices.gpio(0xfff41000, [0; 16], vec![], None).unwrap();
+        devices.imaging_readout_hold(4, 5).unwrap();
+        let mut gpio = devices.models[devices.gpio.unwrap()].take().unwrap();
+        let mut command = devices.models[0].take().unwrap();
+        let mut receiver = devices.models[1].take().unwrap();
+        let mut host = RecordingHost {
+            ram: vec![0x81, 0, 0, 0, 0, 0, 0, 0],
+            ram_base: 0x1000,
+            ..Default::default()
+        };
+        for &(offset, value) in writes {
+            gpio.write(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                0xfff41000 + offset,
+                4,
+                value,
+            );
+        }
+        // Both timing lines enabled.
+        command.write(&mut Cx::new(&mut host, 0, 0, 0), 0xfff6c140, 4, 15);
+        for (offset, value) in [(0x210, 0x1000), (0x208, 0x10401), (0x218, 8), (0x204, 1)] {
+            command.write(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                0xfff6c000 + offset,
+                4,
+                value,
+            );
+        }
+        host.now = 10;
+        command.read(&mut Cx::new(&mut host, 0, 0, 0), 0xfff6c204, 4);
+        receiver.write(&mut Cx::new(&mut host, 0, 0, 0), 0xfff69000, 4, 0);
+        for _ in 0..3 {
+            host.now += 100;
+            receiver.read(&mut Cx::new(&mut host, 0, 0, 0), 0xfff69000, 4);
+        }
+        let rises = |line| host.irqs.iter().filter(|&&irq| irq == (line, true)).count();
+        (rises(100), rises(101))
+    }
+    #[test]
+    fn a_held_readout_pad_withholds_the_end_of_frame_line() {
+        let (ends, starts) = held_frame_lines(&[]);
+        assert!(ends > 0 && starts > 0, "{ends} {starts}");
+        // X-T3 5.11 (0x020cf9f0): pad 4.5 a GPIO (bank +0x0c bits 10..11 = 0), latch
+        // (bank +0x00) high.
+        let held = [(0x10c, 0x0c00_0000), (0x100, 0x0020_0020)];
+        assert_eq!(held_frame_lines(&held), (0, starts));
+        // A GPIO with its latch low does not hold.
+        assert_eq!(
+            held_frame_lines(&[(0x10c, 0x0c00_0000), (0x100, 0x0020_0000)]),
+            (ends, starts)
+        );
+        // Released to its function (0x020cfa24: bank +0x0c bits 10..11 = 1), the
+        // latch still high.
+        let released = [held[0], held[1], (0x10c, 0x0c00_0400)];
+        assert_eq!(held_frame_lines(&released), (ends, starts));
+        // The same pad of another bank does not hold.
+        let other = [(0x0cc, 0x0c00_0000), (0x0c0, 0x0020_0020)];
+        assert_eq!(held_frame_lines(&other), (ends, starts));
+        // Held through the latch first, then the function.
+        let latch_first = [
+            (0x100, 0x0020_0020),
+            (0x10c, 0x0c00_0400),
+            (0x10c, 0x0c00_0000),
+        ];
+        assert_eq!(held_frame_lines(&latch_first), (0, starts));
+    }
+    #[test]
+    fn a_readout_hold_needs_the_imaging_and_gpio_wiring() {
+        let mut devices = Devices::empty();
+        devices.gpio(0xfff41000, [0; 16], vec![], None).unwrap();
+        assert!(devices.imaging_readout_hold(4, 5).is_err());
+        let mut devices = Devices::empty();
+        devices
+            .imaging(
+                map(None),
+                (100, 50, 10, 8),
+                (Some((0x59, 4)), Some((0, 1))),
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(devices.imaging_readout_hold(4, 5).is_err());
+        devices.gpio(0xfff41000, [0; 16], vec![], None).unwrap();
+        assert!(devices.imaging_readout_hold(16, 5).is_err());
+        assert!(devices.imaging_readout_hold(4, 16).is_err());
+        assert!(devices.imaging_readout_hold(4, 5).is_ok());
+    }
     /// Ticks at which `line` rises while the sensor streams, after the timing
     /// generator is programmed for frames of 20 lines of 10 clocks, one sensor
     /// command list writes `registers` (register 0 = 0 takes it out of
@@ -2865,8 +3300,17 @@ mod imaging_admission_tests {
         timing: Option<fujimod_emulator_sensor_input::sensor::GeneratorTiming>,
         registers: &[(u16, u8)],
     ) -> Vec<u64> {
+        frame_starts_beside(timing, registers, None)
+    }
+    /// [`frame_starts`] beside a display whose frame clock is `display`.
+    fn frame_starts_beside(
+        timing: Option<fujimod_emulator_sensor_input::sensor::GeneratorTiming>,
+        registers: &[(u16, u8)],
+        display: Option<(u64, u64)>,
+    ) -> Vec<u64> {
         use fujimod_emulator_devices::test_host::recording::RecordingHost;
         let mut devices = Devices::empty();
+        devices.display_clock.lock().unwrap()[0] = display;
         devices
             .imaging(
                 map(None),
@@ -2924,25 +3368,62 @@ mod imaging_admission_tests {
         }
         starts
     }
+    /// A generator with the declared frame length starts each frame with the display's, at the
+    /// display's period and phase; with no running display, or another length, it does not.
+    #[test]
+    fn a_display_synced_sensor_starts_its_frames_on_the_display_frame() {
+        use fujimod_emulator_sensor_input::sensor::GeneratorTiming;
+        let timing = |lines| {
+            Some(GeneratorTiming {
+                readouts: vec![0],
+                shutter: 0x18,
+                clock_hz: 1,
+                ticks_per_second: 1,
+                display_synced_lines: Some(lines),
+                front: None,
+            })
+        };
+        let live = [(0x01, 11), (0x18, 18), (0x19, 0)];
+        let free = frame_starts(timing(20), &live);
+        assert!(free.len() >= 3, "{free:?}");
+        let synced = frame_starts_beside(timing(20), &live, Some((1_070, 110)));
+        assert!(synced.len() >= 3, "{synced:?}");
+        assert!(
+            synced.iter().all(|at| at % 110 == 1_070 % 110),
+            "{synced:?}"
+        );
+        assert!(synced.windows(2).all(|w| w[1] - w[0] == 110), "{synced:?}");
+        // So in the readout the generator times, where its 20 lines of 10 clocks are 200 ticks.
+        let timed = [(0x01, 0), (0x18, 18), (0x19, 0)];
+        let synced = frame_starts_beside(timing(20), &timed, Some((1_070, 110)));
+        assert!(synced.len() >= 3, "{synced:?}");
+        assert!(synced.windows(2).all(|w| w[1] - w[0] == 110), "{synced:?}");
+        assert_eq!(
+            frame_starts_beside(timing(21), &live, Some((1_070, 110))),
+            free
+        );
+    }
     #[test]
     fn a_declared_readout_frame_lasts_its_programmed_frame_length() {
         use fujimod_emulator_sensor_input::sensor::GeneratorTiming;
         // One tick a clock.
         let timing = Some(GeneratorTiming {
-            readout: 0,
+            readouts: vec![0],
             shutter: 0x18,
             clock_hz: 1,
             ticks_per_second: 1,
+            display_synced_lines: None,
+            front: None,
         });
         // Readout 0 with a shutter line of 18: the generator's 20 lines of 10 clocks.
-        let declared = frame_starts(timing, &[(0x01, 0), (0x18, 18), (0x19, 0)]);
+        let declared = frame_starts(timing.clone(), &[(0x01, 0), (0x18, 18), (0x19, 0)]);
         assert!(declared.len() >= 2, "{declared:?}");
         assert!(
             declared.windows(2).all(|w| w[1] - w[0] == 200),
             "{declared:?}"
         );
         // Another readout keeps the stand-in period.
-        let other = frame_starts(timing, &[(0x01, 5), (0x18, 18), (0x19, 0)]);
+        let other = frame_starts(timing.clone(), &[(0x01, 5), (0x18, 18), (0x19, 0)]);
         assert!(other.windows(2).all(|w| w[1] - w[0] == 100), "{other:?}");
         assert!(other.len() > declared.len());
         // So does the still read-out (shutter line 1) of the timed readout.
@@ -3023,5 +3504,35 @@ mod graph_tests {
         assert_eq!(graph.at(0xfff1000c).unwrap(), 0);
         assert_eq!(graph.at(0xfff10010).unwrap(), 1);
         assert_eq!(graph.at(0xfff10014).unwrap(), 0);
+    }
+
+    #[test]
+    fn countdown_dial_device_supports_exact_checkpoint() {
+        let mut devices = Devices::empty();
+        devices
+            .countdown_timers(
+                0xfff3c000,
+                &[],
+                &[crate::definition::CountdownDial {
+                    name: "rear_command_dial".into(),
+                    node: None,
+                    channel: 2,
+                    phase_ticks: 54_000,
+                    rest_phase: 0,
+                    increase_counts_down: false,
+                }],
+            )
+            .unwrap();
+        let (mut graph, names) = devices.into_graph().unwrap();
+        let dial_id = names["rear_command_dial"];
+        let saved = graph.nodes[dial_id].device.checkpoint().unwrap();
+        graph.nodes[dial_id]
+            .device
+            .validate_checkpoint(&saved)
+            .unwrap();
+        graph.nodes[dial_id]
+            .device
+            .restore_checkpoint(&saved)
+            .unwrap();
     }
 }

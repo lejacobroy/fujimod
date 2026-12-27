@@ -19,6 +19,7 @@ pub mod patch;
 #[cfg(feature = "xp5-loader")]
 mod png_writer;
 pub mod post_mortem;
+pub mod symbols;
 use fujimod_emulator_board_graph as graph;
 mod exr2;
 mod exr2_rom_handoff;
@@ -933,6 +934,8 @@ pub struct Camera {
     pub quantum: usize,
     #[cfg(feature = "xp5-loader")]
     xp5: Option<xp5::RunFacts>,
+    #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+    xp4_inputs: Option<fujimod_emulator_xp4_board::shared::Inputs>,
 }
 
 impl Camera {
@@ -967,6 +970,73 @@ impl Camera {
             return inputs.usb_cable(&mut self.session, connected);
         }
         plug_usb_cable(&mut self.session, connected)
+    }
+
+    /// Borrow the XP4 host input handle (lens aperture ring, GPIO, etc.) when present.
+    #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+    pub fn xp4_inputs(&self) -> Option<&fujimod_emulator_xp4_board::shared::Inputs> {
+        self.xp4_inputs.as_ref()
+    }
+
+    /// Move the XP4 power-controller switch bits declared in the board's
+    /// `power_switch` catalog fact, preserving the rest of the declared word.
+    #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+    pub fn set_xp4_power_switch(&mut self, on: bool) -> Result<(), String> {
+        if self.xp4_inputs.is_none() {
+            return Err("camera has no XP4 power switch input".into());
+        }
+        let devices = self
+            .session
+            .definition
+            .get("devices")
+            .unwrap_or(&self.session.definition);
+        let sw = devices
+            .get("power_switch")
+            .ok_or("board definition declares no power_switch")?;
+        let register = sw["register"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or("power_switch declares no valid register")?;
+        let mask = sw["mask"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or("power_switch declares no valid mask")?;
+        let state_bits = sw[if on { "on" } else { "off" }]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or("power_switch declares no valid on/off bits")?;
+        let base_pointer = format!("/power_spi/5/{register}");
+        let base: u16 = devices
+            .pointer(&base_pointer)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| format!("board definition declares no base word at {base_pointer}"))?;
+        let value = (base & !mask) | (state_bits & mask);
+        fujimod_emulator_xp4_board::shared::set_power_input(&mut self.session, register, value)
+    }
+
+    /// Snapshot the XP4 internal NOR flash medium so a cold power cycle preserves
+    /// camera settings and installed autostart patches.
+    #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+    pub fn xp4_nor_medium(&self) -> Result<Vec<u8>, String> {
+        fujimod_emulator_xp4_board::shared::nor_medium(&self.session)
+    }
+
+    /// Snapshot the XP4 slot-1 SD card medium so a cold power cycle preserves
+    /// files written to the SD card during the session.
+    #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+    pub fn xp4_card_medium(
+        &self,
+    ) -> Result<fujimod_emulator_devices::parts::sd_card::Card, String> {
+        fujimod_emulator_xp4_board::shared::card_medium(&self.session, 0)
+    }
+
+    /// Snapshot the XP4 power-controller 16-byte retained profile header
+    /// (registers 48..=55) so a cold power cycle preserves the active NOR
+    /// settings journal pointer.
+    #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+    pub fn xp4_profile_header(&self) -> Result<Option<[u8; 16]>, String> {
+        fujimod_emulator_xp4_board::shared::power_profile_header(&self.session)
     }
 }
 
@@ -1064,7 +1134,21 @@ pub enum BootRomUse {
 pub fn boot_rom_use(resolved: &ResolvedConfiguration) -> Result<BootRomUse, String> {
     Ok(match startup_path(resolved)? {
         StartupPath::Exr2 => exr2_rom_use(resolved)?,
-        StartupPath::Application => BootRomUse::Unused,
+        StartupPath::Application => {
+            if fujimod_catalog::reference::ReferenceCatalog::bundled()
+                .ok()
+                .and_then(|catalog| {
+                    catalog
+                        .rom_start(&resolved.configuration.firmware_id)
+                        .cloned()
+                })
+                .is_some()
+            {
+                BootRomUse::Optional
+            } else {
+                BootRomUse::Unused
+            }
+        }
         StartupPath::Xp5
             if resolved.start == RunStart::Loader
                 && resolved
@@ -1100,6 +1184,12 @@ pub struct Request {
     pub update: FirmwareFile,
     pub boot_rom: Option<FirmwareFile>,
     pub nand: Option<std::path::PathBuf>,
+    /// Preserved XP4 internal NOR flash bytes (e.g. across an in-place power cycle).
+    pub nor: Option<Vec<u8>>,
+    /// Preserved XP4 16-byte battery-backed power-controller profile header (registers 48..=55).
+    pub profile_header: Option<[u8; 16]>,
+    /// Preserved SD card medium for slot 1 (e.g. across an in-place power cycle).
+    pub card_medium: Option<fujimod_emulator_devices::parts::sd_card::Card>,
     pub settings: Option<std::path::PathBuf>,
     /// The camera's NAND sections, for a run whose settings name a camera.
     pub camera: Option<CameraSections>,
@@ -1132,6 +1222,8 @@ pub struct Request {
     pub scene: Option<std::path::PathBuf>,
     /// A virtual access point attached to the run's MT5931 endpoint.
     pub access_point: Option<Value>,
+    /// A virtual phone that joins the network the run's MT5931 endpoint serves.
+    pub phone: Option<Value>,
     /// The lens part folder or description file on an EXR II body's X-mount connector.
     pub lens: Option<std::path::PathBuf>,
 }
@@ -1154,6 +1246,9 @@ pub fn open_request(
     }
     if request.access_point.is_some() && path != StartupPath::Exr2 {
         return Err("virtual MT5931 access points require an EXR II run".into());
+    }
+    if request.phone.is_some() && path != StartupPath::Exr2 {
+        return Err("a virtual phone on an MT5931 network requires an EXR II run".into());
     }
     if request.lens.is_some() && !matches!(path, StartupPath::Exr2 | StartupPath::Xp5) {
         return Err("an attached X-mount lens input requires an EXR II or XP5 run".into());
@@ -1205,7 +1300,7 @@ pub fn open_request(
                     access_point: request.access_point,
                     lens: request.lens,
                     capability_reply: None,
-                    phone: None,
+                    phone: request.phone,
                     sd_card_transfer_ticks: request.sd_card_transfer_ticks,
                     card_layout: request.card_layout.clone(),
                     card_initialization_fault: request.card_initialization_fault.clone(),
@@ -1250,13 +1345,18 @@ pub fn open_request(
             }
             StartupInputs::Application(application::Startup {
                 update: request.update,
+                boot_rom: request.boot_rom,
                 plan: request.application_plan,
                 discovery: request.discovery,
                 quantum: None,
                 card_image: card.image,
+                card_medium: request.card_medium,
                 card_files: card.files,
+                nor: request.nor,
+                profile_header: request.profile_header,
                 second_card,
                 camera_settings: request.camera_settings,
+                execution_policy: request.execution_policy,
             })
         }
     };
@@ -1352,6 +1452,8 @@ pub fn open(resolved: ResolvedConfiguration, inputs: StartupInputs) -> Result<Ca
                 quantum,
                 #[cfg(feature = "xp5-loader")]
                 xp5: None,
+                #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+                xp4_inputs: None,
             })
         }
         #[cfg(feature = "xp5-loader")]
@@ -1374,6 +1476,8 @@ pub fn open(resolved: ResolvedConfiguration, inputs: StartupInputs) -> Result<Ca
                 quantum,
                 #[cfg(feature = "xp5-loader")]
                 xp5: None,
+                #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+                xp4_inputs: started.xp4_inputs,
             })
         }
         _ => Err(format!(
@@ -1394,25 +1498,77 @@ fn is_exr2_run(resolved: &ResolvedConfiguration) -> bool {
 pub struct TraceOutput {
     pub path: PathBuf,
     pub limit: usize,
+    /// Drop this many leading instruction entries before recording (tail traces).
+    pub skip: u64,
+    /// Host-side symbols naming exact instruction addresses, parsed up front.
+    pub symbols: Option<symbols::Symbols>,
 }
 
 impl TraceOutput {
+    /// Build the trace output, reading any symbol file now. A bad symbol file
+    /// fails here, before the boot starts, so a long run cannot end with no
+    /// trace file and no error until the end.
+    pub fn new(
+        path: PathBuf,
+        limit: usize,
+        skip: u64,
+        symbols: Option<&Path>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            path,
+            limit,
+            skip,
+            symbols: symbols::Symbols::from_path(symbols)?,
+        })
+    }
+
     pub fn begin(
         &self,
         session: &Session,
     ) -> Result<fujimod_emulator::board::observation::PcTrace, String> {
-        session.board.trace_pcs(self.limit)
+        session.board.trace_pcs_skipping(self.limit, self.skip)
     }
 
     pub fn write(
         &self,
         trace: fujimod_emulator::board::observation::PcTrace,
     ) -> Result<(), String> {
-        let entries = trace.take();
+        self.write_entries(trace.take())
+    }
+
+    /// Name and serialize PC entries after a run; separated from the trace
+    /// handle so the output shape can be checked without a board session.
+    pub fn write_entries(
+        &self,
+        entries: fujimod_emulator::board::observation::PcEntries,
+    ) -> Result<(), String> {
         let file = File::create(&self.path)
             .map_err(|error| format!("{}: {error}", self.path.display()))?;
         let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, &entries).map_err(|error| error.to_string())?;
+        if let Some(symbols) = self.symbols.as_ref() {
+            // Naming is presentation of the output file only; the entry type
+            // stays free of host-side symbol data.
+            let rows: Vec<serde_json::Value> = entries
+                .entries
+                .iter()
+                .map(|entry| {
+                    let mut value = serde_json::to_value(entry).unwrap_or(serde_json::Value::Null);
+                    if let (Some(name), Some(object)) =
+                        (symbols.exact(entry.pc), value.as_object_mut())
+                    {
+                        object.insert(
+                            "name".to_owned(),
+                            serde_json::Value::String(name.to_owned()),
+                        );
+                    }
+                    value
+                })
+                .collect();
+            let payload = serde_json::json!({ "entries": rows, "omitted": entries.omitted });
+            serde_json::to_writer(&mut writer, &payload).map_err(|error| error.to_string())?;
+        } else {
+            serde_json::to_writer(&mut writer, &entries).map_err(|error| error.to_string())?;
+        }
         std::io::Write::flush(&mut writer).map_err(|error| error.to_string())
     }
 }
@@ -2649,13 +2805,28 @@ fn to_rec_inner(
                 .as_ref()
                 .ok_or("selected firmware has no first-start menu facts")?;
 
-            if u64::from(report.menu_node) == menu.menu_node {
-                let children = u64::from(word(session, menu.menu_node + menu.children_offset)?);
-                for (row, language) in menu.languages.iter().enumerate() {
-                    if word(session, children + row as u64 * menu.row_bytes)? != language.key {
-                        return Err(
-                            "START MENU language rows differ from their firmware facts".into()
-                        );
+            // A dynamic menu node is heap-allocated afresh each boot, so the
+            // language screen is recognised as the setup screen that is not the
+            // calendar, from the live node's kind word read once here.
+            let node_kind = if menu.dynamic_menu_node {
+                Some(word(session, u64::from(report.menu_node))?)
+            } else {
+                None
+            };
+            let on_language_screen = match node_kind {
+                Some(kind) => kind != menu.date_kind,
+                None => u64::from(report.menu_node) == menu.menu_node,
+            };
+            if on_language_screen {
+                // A dynamic menu node carries no flat child table to verify.
+                if !menu.dynamic_menu_node {
+                    let children = u64::from(word(session, menu.menu_node + menu.children_offset)?);
+                    for (row, language) in menu.languages.iter().enumerate() {
+                        if word(session, children + row as u64 * menu.row_bytes)? != language.key {
+                            return Err(
+                                "START MENU language rows differ from their firmware facts".into(),
+                            );
+                        }
                     }
                 }
                 let preferred: Vec<String> = session.definition["inputs"]["preferred_languages"]
@@ -2674,15 +2845,32 @@ fn to_rec_inner(
                         .as_ref()
                         .and_then(|p| p.language.as_deref()),
                 )?;
-                let current = word(session, menu.cursor)? as usize;
-                if current >= menu.languages.len() {
-                    return Err("START MENU cursor is outside its language rows".into());
-                }
+                // Resolve the highlighted row index. A row-index cursor holds it
+                // directly; a value cursor holds the stored language value, which
+                // is matched back to its row.
+                let position = |session: &Session| -> Result<usize, String> {
+                    let raw = word(session, menu.cursor)?;
+                    if menu.cursor_is_value {
+                        menu.languages
+                            .iter()
+                            .position(|language| language.value == raw)
+                            .ok_or_else(|| {
+                                format!("START MENU cursor value {raw} is not an offered language")
+                            })
+                    } else {
+                        let index = raw as usize;
+                        if index >= menu.languages.len() {
+                            return Err("START MENU cursor is outside its language rows".into());
+                        }
+                        Ok(index)
+                    }
+                };
+                let current = position(session)?;
                 if current != selected {
                     presses += 1;
                     let key = if current > selected { "UP" } else { "DOWN" };
                     press_setup_key(session, &spec, start, key, driver).and_then(|()| {
-                        let after = word(session, menu.cursor)? as usize;
+                        let after = position(session)?;
                         let expected = if current > selected { current - 1 } else { current + 1 };
                         if after != expected { return Err(format!("START MENU cursor did not move from {current} to {expected}: {after}")); }
                         Ok(())
@@ -2693,7 +2881,11 @@ fn to_rec_inner(
                     press_setup_key(session, &spec, start, &start.key, driver)
                 }
             } else {
-                if word(session, u64::from(report.menu_node))? == menu.date_kind {
+                let is_calendar = match node_kind {
+                    Some(kind) => kind == menu.date_kind,
+                    None => word(session, u64::from(report.menu_node))? == menu.date_kind,
+                };
+                if is_calendar {
                     setup_calendar(session, &spec, menu, driver, &mut presses)?;
                 }
                 presses += 1;

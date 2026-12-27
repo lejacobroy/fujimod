@@ -14,14 +14,14 @@ the emulator was at REC. Some differences come from that alone.
 
 ## Per range
 
-| Range | Address | Equal bytes | Zero (real / emulator) | Main differences |
-|---|---|---|---|---|
-| configuration mirror | `0x2668000` + `0x420000` | 90.6% | 86.5% / 93.4% | factory data past `+0x40000` (below) |
-| bss-0 | `0x5b9e0` + `0x23fc0` | 99.4% | 83.5% / 83.4% | scattered; the boot handoff at `0x7f3dc` |
-| bss-3 | `0x97d1c0` + `0x37c80` | 99.97% | 99.9% / 99.9% | one 0x48-byte block at `0x9b391c` |
-| bss-4 | `0x9fd1c0` + `0x37c80` | 98.0% | 98.0% / 99.9% | two ~0xb98-byte buffers at `0xa21358` and `0xa2af98`, real only |
-| bss-5 (to `0xfe6000`) | `0xe34000` + `0x1b2000` | 81.6% | 53.6% / 39.7% | the settings store copy `0xea9080`-`0xf29080` |
-| bss-6 | `0x18e3000` + `0x6d5000` | 98.5% | 99.8% / 98.4% | live-view register lists at REC, emulator only |
+| Range                 | Address                  | Equal bytes | Zero (real / emulator) | Main differences                                                |
+| --------------------- | ------------------------ | ----------- | ---------------------- | --------------------------------------------------------------- |
+| configuration mirror  | `0x2668000` + `0x420000` | 90.6%       | 86.5% / 93.4%          | factory data past `+0x40000` (below)                            |
+| bss-0                 | `0x5b9e0` + `0x23fc0`    | 99.4%       | 83.5% / 83.4%          | scattered; the boot handoff at `0x7f3dc`                        |
+| bss-3                 | `0x97d1c0` + `0x37c80`   | 99.97%      | 99.9% / 99.9%          | one 0x48-byte block at `0x9b391c`                               |
+| bss-4                 | `0x9fd1c0` + `0x37c80`   | 98.0%       | 98.0% / 99.9%          | two ~0xb98-byte buffers at `0xa21358` and `0xa2af98`, real only |
+| bss-5 (to `0xfe6000`) | `0xe34000` + `0x1b2000`  | 81.6%       | 53.6% / 39.7%          | the settings store copy `0xea9080`-`0xf29080`                   |
+| bss-6                 | `0x18e3000` + `0x6d5000` | 98.5%       | 99.8% / 98.4%          | live-view register lists at REC, emulator only                  |
 
 ## Confirmed on the camera
 

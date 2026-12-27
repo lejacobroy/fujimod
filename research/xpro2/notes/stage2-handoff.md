@@ -49,15 +49,9 @@ Evidence:
   - otherwise -> `0` (`0xa8a0`)
 - `0xa8b0` stores the result at `0x16bdc` and returns it.
 
-The only stage-2 store of that byte into the handoff is the caller
-`0x434`:
-
-```
-0x480  bl    0xa734
-0x484  movw  r3, #0xac28
-0x488  movt  r3, #1
-0x48c  str   r0, [r3, #0x5bc]
-```
+The only stage-2 store of that byte into the handoff is in the caller
+`0x434`: at `0x480` it calls `0xa734` and stores the returned value at
+handoff `0x1ac28 + 0x5bc`.
 
 So handoff `+0x5bc` is the boot-media byte. A normal NOR boot is expected
 to leave `2` there; that matches the later application reader, not a
@@ -72,17 +66,18 @@ and bank 13 pins 3-6 (`8DIR_*`, active low). `8DIR_U` is bank 13 pin 3.
 
 Stage 2 `0xeb0` initializes the GPIO banks, then at `0xfe8` calls
 `0x7220(5, bank)` for banks `0..15` and stores each input word into the
-handoff. The destination pointer is `0x1ac24`; `str r0, [r5, #4]!` writes
-the first word at `0x1ac28`.
+handoff. The destination pointer starts at `0x1ac24` and moves forward 4 bytes
+before each store, so the first word lands at `0x1ac28`.
 
 `0x7220` case 5 builds `0xfff0c014 + (bank << 6)`, the GPIO input register
 (`base 0xfff0c000`, input at `+0x14`). Case 5 is the input word.
 
 That loop is the only stage-2 path that reads bank 0 and bank 13 as whole
 input words and writes them into the handoff. After the store, stage 2
-never reloads those snapshot words. Every later `movw #0xac28` site writes
-or reads `+0x140`, `+0x144`, `+0x14e`, `+0x154`/`+0x156`/`+0x157`,
-`+0x1b0`, `+0x5bc`, or the progress records at `+0x40`.
+never reloads those snapshot words. Every later stage-2 reference to the
+handoff at `0x1ac28` writes or reads `+0x140`, `+0x144`, `+0x14e`,
+`+0x154`/`+0x156`/`+0x157`, `+0x1b0`, `+0x5bc`, or the progress records at
+`+0x40`.
 
 When the chord is held, stage 2 therefore stores the pressed levels in
 `+0x00` and `+0x34`. It does not convert them into a service value.
@@ -92,15 +87,15 @@ When the chord is held, stage 2 therefore stores the pressed levels in
 Stage 2 `0x7588` is the live pin reader (`0x7220` case 5, then a bit
 test). Direct calls use:
 
-| Call | Pin id | Meaning |
-| --- | --- | --- |
-| `0x7ec` | `0x1000e` | bank 1 pin 14 |
-| `0x808`, `0x84c` | `0xb` | bank 0 pin 11 |
-| `0x860` | `0xe0001` | bank 14 pin 1 |
-| `0x870` | `0xe0000` | bank 14 pin 0 |
+| Call             | Pin id    | Meaning       |
+| ---------------- | --------- | ------------- |
+| `0x7ec`          | `0x1000e` | bank 1 pin 14 |
+| `0x808`, `0x84c` | `0xb`     | bank 0 pin 11 |
+| `0x860`          | `0xe0001` | bank 14 pin 1 |
+| `0x870`          | `0xe0000` | bank 14 pin 0 |
 | `0x880`, `0x890` | `0xb0000` | bank 11 pin 0 |
-| `0x8a4` | `0xb0002` | bank 11 pin 2 |
-| `0x18f8` | `0x1000e` | bank 1 pin 14 |
+| `0x8a4`          | `0xb0002` | bank 11 pin 2 |
+| `0x18f8`         | `0x1000e` | bank 1 pin 14 |
 
 None of those ids is bank 0 pin 0/1 or bank 13 pin 3-6.
 
@@ -142,22 +137,21 @@ from `0x57ab0` to `0x58b54` with `r0 = r7` and `r1 = r8`.
 
 Kernel `0x58bc4` later loads `0x7f3d8` and calls it if non-zero. That word
 is the kernel argument saved beside the copy, not a chord flag. No other
-kernel `movw #0xf3dc` / `#0xf3d8` site exists in the `0x40000` image.
+kernel code in the `0x40000` image builds the address `0x7f3dc` or `0x7f3d8`.
 
-Every confirmed application construction of `0x7f3dc` (`movw #0xf3dc` +
-`movt #7`):
+Every confirmed place where the application builds the address `0x7f3dc`:
 
-| Site | What it reads or writes | USB-mode role |
-| --- | --- | --- |
-| `0xb0bba4` | snapshot word `bank` | GPIO helper; no USB caller found |
-| `0xb0bbcc` | snapshot pin bit | callers `0xb2de30`, `0xb48d7c`, `0xb48edc`, `0xb48f60` (key/power helpers) |
-| `0xb2dd4c` | `+0x140` power-on cause | copies cause to `0xe86f28` |
-| `0xb4217c` | `+0x1b0` | copies a flag, then may clear `+0x1b0` |
-| `0xb95308` | `+0x5bc` boot-media byte | `0xb0ed54` stores it at `0xe82eb5` and programs the matching media path |
-| `0xb9a8f8` | `+0x190` ADC sample | scaled comparison |
-| `0xba5b94` / `0xba5cf0` | progress records at `+0x40` / `+0xc0` | looks for the `STDE` marker |
-| `0xba99a0` .. `0xba9be0` | `+0x144`, `+0x148`, `+0x154`..`+0x157` | backup/RTC block |
-| `0xbbcf64` | `+0x1b4` | byte copied onward |
+| Site                     | What it reads or writes                | USB-mode role                                                              |
+| ------------------------ | -------------------------------------- | -------------------------------------------------------------------------- |
+| `0xb0bba4`               | snapshot word `bank`                   | GPIO helper; no USB caller found                                           |
+| `0xb0bbcc`               | snapshot pin bit                       | callers `0xb2de30`, `0xb48d7c`, `0xb48edc`, `0xb48f60` (key/power helpers) |
+| `0xb2dd4c`               | `+0x140` power-on cause                | copies cause to `0xe86f28`                                                 |
+| `0xb4217c`               | `+0x1b0`                               | copies a flag, then may clear `+0x1b0`                                     |
+| `0xb95308`               | `+0x5bc` boot-media byte               | `0xb0ed54` stores it at `0xe82eb5` and programs the matching media path    |
+| `0xb9a8f8`               | `+0x190` ADC sample                    | scaled comparison                                                          |
+| `0xba5b94` / `0xba5cf0`  | progress records at `+0x40` / `+0xc0`  | looks for the `STDE` marker                                                |
+| `0xba99a0` .. `0xba9be0` | `+0x144`, `+0x148`, `+0x154`..`+0x157` | backup/RTC block                                                           |
+| `0xbbcf64`               | `+0x1b4`                               | byte copied onward                                                         |
 
 `0xb95308` is reached from `0xb952ec`, called at `0xba9650` during
 application bring-up. It consumes the boot-media byte. It does not read

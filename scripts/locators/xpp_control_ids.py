@@ -85,6 +85,7 @@ import struct
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xpp_application_startup as startup
@@ -118,7 +119,7 @@ class Memory:
     def code(self) -> Iterator[tuple[int, tuple[int, ...]]]:
         for base, data in self.images.items():
             count = len(data) // 4
-            yield base, struct.unpack_from(f"<{count}I", data)
+            yield base, cast(tuple[int, ...], struct.unpack_from(f"<{count}I", data))
 
 
 def decode_images(dat: bytes, tool: Path) -> dict[int, bytes]:
@@ -169,7 +170,7 @@ def branch(address: int, word: int) -> int:
     return address + 8 + offset * 4
 
 
-def scanner_reader(memory: Memory) -> dict:
+def scanner_reader(memory: Memory) -> dict[str, int]:
     found = []
     for base, words in memory.code():
         for i in range(len(words) - 16):
@@ -232,7 +233,7 @@ def scanner_bounds(memory: Memory, lookup: int) -> tuple[int, int]:
     return stride, count
 
 
-def debug_vocabulary(memory: Memory) -> list[dict]:
+def debug_vocabulary(memory: Memory) -> list[dict[str, Any]]:
     starts = [
         base + offset
         for base, data in memory.images.items()
@@ -282,7 +283,8 @@ def translator(memory: Memory) -> tuple[int, int]:
 
 
 def table_rows(memory: Memory, address: int) -> list[tuple[int, int, int]] | None:
-    rows, keys = [], set()
+    rows: list[tuple[int, int, int]] = []
+    keys: set[int] = set()
     try:
         for index in range(1024):
             key, event, flag = struct.unpack(
@@ -301,7 +303,7 @@ def table_rows(memory: Memory, address: int) -> list[tuple[int, int, int]] | Non
 
 def translation(
     memory: Memory, function: int, none: int
-) -> tuple[dict, dict[int, int]]:
+) -> tuple[dict[str, Any], dict[int, int]]:
     """The translation record and each key's flag (absent for a switch)."""
     words = [memory.word(function + 4 * i) for i in range(64)]
     for i, word in enumerate(words[:-4]):
@@ -361,7 +363,8 @@ def switch_rows(
     result = movw(memory.word(fallback))
     if result is None or imm16(memory.word(fallback)) != none:
         raise SystemExit("switch default does not load the no-event value")
-    rows, cases = [], []
+    rows: list[tuple[int, int]] = []
+    cases: list[int] = []
     for index in range(span + 1):
         target = memory.word(table + 4 * index)
         cases.append(target)
@@ -396,14 +399,14 @@ def switch_rows(
     return rows, min(cases), end
 
 
-def body_records(body_id: str) -> tuple[dict, dict]:
+def body_records(body_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
     folder = ROOT / "catalog/bodies" / body_id
     body = json.loads((folder / "body.json").read_text())
     controls = json.loads((folder / "controls.json").read_text())
     return body, controls
 
 
-def bindings(controls: dict) -> list[tuple[str, str]]:
+def bindings(controls: dict[str, Any]) -> list[tuple[str, str]]:
     """(claim target, debug key) for every debug-key binding, without repeats."""
     found = []
 
@@ -432,7 +435,9 @@ def bindings(controls: dict) -> list[tuple[str, str]]:
     return found
 
 
-def electrical(witness: dict, connections: list[dict]) -> dict | None:
+def electrical(
+    witness: dict[str, Any], connections: list[dict[str, Any]]
+) -> dict[str, object] | None:
     kind, source = witness["input_kind"], witness["source"]
     for connection in connections:
         signals = connection.get("signals", [])
@@ -467,7 +472,9 @@ def electrical(witness: dict, connections: list[dict]) -> dict | None:
     return None
 
 
-def locate(memory: Memory, firmware_id: str, body: dict, controls: dict) -> dict:
+def locate(
+    memory: Memory, firmware_id: str, body: dict[str, Any], controls: dict[str, Any]
+) -> dict[str, object]:
     reader = scanner_reader(memory)
     stride, count = scanner_bounds(memory, reader["lookup"])
     if stride != reader["row"]:
@@ -521,14 +528,14 @@ def locate(memory: Memory, firmware_id: str, body: dict, controls: dict) -> dict
             "electrical": electrical(witness, connections),
         })
 
-    def claimable(row: dict) -> bool:
+    def claimable(row: dict[str, Any]) -> bool:
         witness = row["scanner"]["witness"]
-        kind = witness["input_kind"]
+        kind = cast(str, witness["input_kind"])
         if kind in ("kind_1", "kind_2"):
             return True
         return kind == "kind_5" and callbacks[witness["source"]] == 1
 
-    extra = []
+    extra: list[dict[str, Any]] = []
     for target, name in bound:
         matches = [key["event"] for key in vocabulary if key["name"] == name]
         if len(matches) != 1:
@@ -604,7 +611,7 @@ def locate(memory: Memory, firmware_id: str, body: dict, controls: dict) -> dict
     }
 
 
-def differences(fresh: dict, stored: dict) -> list[str]:
+def differences(fresh: dict[str, Any], stored: dict[str, Any]) -> list[str]:
     found = [key for key in fresh if key != "inputs" and fresh[key] != stored.get(key)]
     stored_inputs = {entry["id"]: entry for entry in stored.get("inputs", [])}
     fresh_inputs = {entry["id"]: entry for entry in fresh["inputs"]}

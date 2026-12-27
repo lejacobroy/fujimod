@@ -3,12 +3,17 @@
 use fujimod_emulator_devices::bus::ReadValidity;
 use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::{Cx, Device};
-use fujimod_emulator_imaging::exposure::{Exposure, ExposureHandle};
+use fujimod_emulator_imaging::exposure::{Exposure, ExposureHandle, exposed_line};
 use fujimod_emulator_imaging::{frame::Scene, xtrans};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+
+/// Functional upper bound for one sensor DMA frame (256 MiB: accommodates
+/// 102 MP medium-format 16-bit RAW frames at ~204 MiB while refusing runaway
+/// guest strides or heights).
+const MAX_FUNCTIONAL_DMA_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SensorState {
@@ -40,6 +45,9 @@ pub struct SensorState {
     /// last one was written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_still_raws: Vec<StillRaw>,
+    /// How many still pictures were written at each buffer address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    still_writes: BTreeMap<u64, u64>,
     /// The still channel's destination was programmed and no frame has used it yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub still_programmed: bool,
@@ -58,10 +66,6 @@ pub struct SensorState {
     /// frame, which a still read-out's exposure follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_exposure: Option<f64>,
-    /// With a [`FrameTiming`] or a [`GeneratorTiming`]: the tick the last frame of the timed
-    /// readout ended (see [`Sensor::next_frame_end`]); none outside that readout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timed_frame_end: Option<u64>,
     /// With a [`GeneratorTiming`]: the timing generator's frame length and line length words
     /// (sensor command block +0x194 and +0x198), as the firmware last wrote them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +79,10 @@ pub struct SensorState {
     /// while no frame is being delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_clock: Option<FrameClock>,
+    /// The firmware holds the sensor's read-out (see [`Sensor::set_readout_held`]): frames
+    /// go on, but they end with no end-of-frame timing line.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readout_held: bool,
 }
 /// A receiver frame start and the frame's length, noted by the receiver as it delivers the
 /// frame ([`Sensor::note_frame_start`]).
@@ -100,15 +108,16 @@ impl Default for SensorState {
             movie_raws: Vec::new(),
             movie_field: None,
             earlier_still_raws: Vec::new(),
+            still_writes: BTreeMap::new(),
             still_programmed: false,
             second_programmed: false,
             unit_running: false,
             still_readout: false,
             live_exposure: None,
-            timed_frame_end: None,
             generator: None,
             generator_running: false,
             frame_clock: None,
+            readout_held: false,
         }
     }
 }
@@ -125,6 +134,11 @@ impl SensorState {
             .len()
             .saturating_sub(EARLIER_STILL_RAWS);
         self.earlier_still_raws.drain(..excess);
+        self.replace_still_raw(picture);
+    }
+    /// Make `picture` the last still channel picture without keeping the previous one.
+    fn replace_still_raw(&mut self, picture: StillRaw) {
+        *self.still_writes.entry(picture.address).or_default() += 1;
         self.still_raw = Some(picture);
     }
 }
@@ -188,6 +202,12 @@ pub struct ImageRoutes {
 /// in its active area: the first `optical_black.0` samples of every line and the first
 /// `optical_black.1` lines are optical black (1024), and the scene is rendered at the size of
 /// the rest, site (0, 0) still at the destination.
+///
+/// Two units. X-H2S 7.30 reads one still frame out through both RAW DMA units, each with every
+/// other line: 6300x2154 16-bit samples at pitch 0x6300, unit 3 at 0x17ca0c638 and unit 2 half
+/// a pitch (0x3180) further. That exact shape ([`Sensor::still_unit_picture`]) is one picture
+/// of twice the lines at half the pitch: each unit writes its own lines of one scene, and the
+/// still channel records the whole picture.
 /// The picture a sensor sees on its board, given a device context: normally
 /// [`fujimod_emulator_imaging::frame::still_scene`], the board's picture or colour bars.
 pub type ScenePicker = fn(&Cx<'_>) -> Arc<Scene>;
@@ -303,46 +323,38 @@ impl StillRaw {
         self.address < other.end() && other.address < self.end()
     }
 }
-/// The frame length of one decoded sensor readout (opt-in, [`Sensor::with_frame_timing`]).
-///
-/// X-T5 4.31: the S1 contrast AF switches the sensor to a fast readout (firmware readout mode
-/// 0x113, sensor register 0x01 = 0x07) and plans its scan in frames of that readout: the AF
-/// frame period [0x44a37d8] comes from 0x3032cfc, which takes the mode's row of the table at
-/// 0x36d9fb8 (row 96: 386 lines of 432 clocks at 72 MHz = 6 us a line, 2316 us) and lengthens
-/// it for the exposure (2593 us = 432 lines). The sensor's frame-length register (0x18 low,
-/// 0x19 high) counts line pairs less two: 191 for the 386-line base frame, then 214 for the
-/// 432-line frame. Frames of that readout therefore last (value + 2) x 2 lines of 6 us. The
-/// other readouts' line lengths are not decoded; their frames keep the device's stand-in
-/// period.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FrameTiming {
-    /// The value of sensor register 0x01 that selects the decoded readout.
-    pub readout: u8,
-    /// The length of one line of that readout in ticks (nanoseconds).
-    pub line_ticks: u64,
-}
-/// The frame length the sensor command block's timing generator programs, followed in one
-/// sensor readout (opt-in, [`Sensor::with_generator_timing`]).
+/// The frame length the sensor command block's timing generator programs, followed in the
+/// listed sensor readouts (opt-in, [`Sensor::with_generator_timing`]).
 ///
 /// X-T4 2.12: each time the firmware sets a sensor mode it writes the generator's frame
 /// length in lines (+0x194, bits 15..0) and its line length in sensor clocks (+0x198, bits
 /// 15..0), then repeats them in a second bank at +0x1a0. The 4K 23.98P record writes 7176
 /// lines of 418 clocks, movie live view 5744 lines of 418 clocks (the 29.988 frames a second
-/// of the firmware's mode table at 72 MHz). Only frames of the declared readout (sensor
+/// of the firmware's mode table at 72 MHz). Only frames of the declared readouts (sensor
 /// register 0x01) follow the generator, and not the still read-out, whose shutter line
 /// (the 16-bit word at `shutter`) is 0 or 1: the mechanical shutter times that one. Other
 /// frames keep the device's stand-in period.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratorTiming {
-    /// The value of sensor register 0x01 that selects the timed readout.
-    pub readout: u8,
+    /// The values of sensor register 0x01 that select a timed readout.
+    pub readouts: Vec<u8>,
     /// Sensor register of the shutter line's low byte; the next register holds the high byte.
     pub shutter: u16,
     /// Sensor clock frequency.
     pub clock_hz: u64,
     /// The device tick rate.
     pub ticks_per_second: u64,
+    /// The frame length in lines (+0x194, bits 15..0) with which the generator waits for the
+    /// display's frame instead of ending its frames itself (see [`Sensor::waits_for_display`]).
+    pub display_synced_lines: Option<u16>,
+    /// Sensor register that puts lines in front of the picture, when decoded (see
+    /// [`Sensor::line_exposed_at`]).
+    pub front: Option<u16>,
 }
+/// The frame clock of each display output as (a frame start, frame period) in ticks; `None`
+/// while the output is stopped. The display controllers write it, and a sensor that waits for
+/// the display reads it.
+pub type DisplayFrameClock = Arc<Mutex<[Option<(u64, u64)>; 2]>>;
 /// The sensor chip's register gates, facts of the chip (the catalog's image-sensor part).
 /// Each is `(register, mask)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -361,11 +373,10 @@ pub struct Sensor(
     Gates,
     Option<StillChannel>,
     ExposureHandle,
-    Option<FrameTiming>,
+    Option<GeneratorTiming>,
     Option<ScenePicker>,
     Option<SceneReadout>,
     Option<Arc<ExposureLaw>>,
-    Option<GeneratorTiming>,
     Option<u32>,
 );
 impl Sensor {
@@ -385,7 +396,6 @@ impl Sensor {
             None,
             None,
             None,
-            None,
         )
     }
     /// Raise `irq` as an edge at the first frame start after the unit's run word (+0x404 bit 0,
@@ -396,19 +406,19 @@ impl Sensor {
     /// 168, callback 0x303f758 posts imaging event 0x159e) and a 20 s software timer that posts
     /// event 0x159f instead. Which event ends the wait, and what raises the line, was not read.
     pub fn with_unit_done_interrupt(mut self, irq: u32) -> Self {
-        self.10 = Some(irq);
+        self.9 = Some(irq);
         self
     }
     /// The unit's run word was written.
     pub fn unit_run(&self, run: bool) {
-        if self.10.is_some() {
+        if self.9.is_some() {
             self.0.lock().unwrap().unit_running = run;
         }
     }
-    /// Let the frame length follow the sensor command block's timing generator in one readout
+    /// Let the frame length follow the sensor command block's timing generator in its readouts
     /// (see [`GeneratorTiming`]). Set it before the sensor is cloned into its devices.
     pub fn with_generator_timing(mut self, timing: GeneratorTiming) -> Self {
-        self.9 = Some(timing);
+        self.5 = Some(timing);
         self
     }
     /// The sensor command block's timing generator words +0x180..+0x1b0 were written: the
@@ -418,7 +428,7 @@ impl Sensor {
         if offset == GENERATOR_RUN {
             self.0.lock().unwrap().generator_running = value & 1 != 0;
         }
-        if self.9.is_none() || !matches!(offset, 0x194 | 0x198) {
+        if self.5.is_none() || !matches!(offset, 0x194 | 0x198) {
             return;
         }
         let mut s = self.0.lock().unwrap();
@@ -435,35 +445,46 @@ impl Sensor {
     pub fn generator_running(&self) -> bool {
         self.0.lock().unwrap().generator_running
     }
-    /// Let the frame length follow the sensor's registers in one decoded readout (see
-    /// [`FrameTiming`]). Set it before the sensor is cloned into its devices.
-    pub fn with_frame_timing(mut self, timing: FrameTiming) -> Self {
-        self.5 = Some(timing);
-        self
+    /// The firmware holds or releases the sensor's read-out through a pad the body declares
+    /// (the XP4 board's `imaging_readout_hold`). While held, frames still start, with their
+    /// frame-start timing line and pulse, but they end with no end-of-frame timing line
+    /// (timing route 1, pending bits 2 and 3).
+    ///
+    /// X-T3 5.11: in a slow live view, such as power save, the AE task reads the sensor out
+    /// once every few frames. 0x020a1c24, a frame-start callback (GIC 101), counts frames
+    /// from 1 up to the period it keeps in 0x2e6c7cd. The end-of-frame callback (GIC 100,
+    /// list 0x011a2374, callback 0x0209c94c) restarts the count at 0 through 0x02097f9c, and
+    /// 0x0209d53c then holds pad 4.5 (logical pad 8, 0x020cf9f0) high as a GPIO output and
+    /// counts 1. One frame before the period ends, 0x020a1c24 masks the end-of-frame
+    /// callbacks (0x011a2c28) and releases the pad to its function (0x020cfa24). The count can
+    /// reach the period only if no end-of-frame line comes while the pad holds the sensor.
+    /// The pad's role is INFERRED from that cycle, not measured.
+    pub fn set_readout_held(&self, held: bool) {
+        self.0.lock().unwrap().readout_held = held;
     }
-    /// The length of the current frame in ticks: in the decoded readout ([`FrameTiming`]) the
+    /// The firmware holds the sensor's read-out (see [`Sensor::set_readout_held`]).
+    pub fn readout_held(&self) -> bool {
+        self.0.lock().unwrap().readout_held
+    }
+    /// The length of the current frame in ticks: in a timed readout ([`GeneratorTiming`]) the
     /// programmed frame length, otherwise `stand_in` (the device's configured period).
     pub fn frame_ticks(&self, stand_in: u64) -> u64 {
         let s = self.0.lock().unwrap();
         self.timed_frame_ticks(&s).unwrap_or(stand_in)
     }
-    /// The programmed frame length while the decoded readout ([`FrameTiming`]) or the readout
-    /// timed by the generator ([`GeneratorTiming`]) is selected.
-    fn timed_frame_ticks(&self, s: &SensorState) -> Option<u64> {
-        if let Some(timing) = self.9 {
-            return Self::generator_frame_ticks(timing, s);
-        }
-        let timing = self.5?;
-        // Only a readout the firmware selected: an unwritten register 0x01 selects none.
-        if s.registers.get(&0x01) != Some(&timing.readout) {
-            return None;
-        }
-        let r = |a: u16| u64::from(s.registers.get(&a).copied().unwrap_or(0));
-        let pairs = r(0x18) | r(0x19) << 8;
-        Some((pairs + 2) * 2 * timing.line_ticks)
+    /// The generator is programmed to wait for the display's frame: its frame length is the
+    /// declared [`GeneratorTiming::display_synced_lines`].
+    pub fn waits_for_display(&self) -> bool {
+        let limit = self.5.as_ref().and_then(|t| t.display_synced_lines);
+        let generator = self.0.lock().unwrap().generator;
+        limit.is_some() && limit.map(u32::from) == generator.map(|[frame, _]| frame & 0xffff)
     }
-    fn generator_frame_ticks(timing: GeneratorTiming, s: &SensorState) -> Option<u64> {
-        if s.registers.get(&0x01) != Some(&timing.readout) {
+    /// The programmed frame length while a readout timed by the generator ([`GeneratorTiming`])
+    /// is selected.
+    fn timed_frame_ticks(&self, s: &SensorState) -> Option<u64> {
+        let timing = self.5.as_ref()?;
+        // Only a readout the firmware selected: an unwritten register 0x01 selects none.
+        if !timing.readouts.contains(s.registers.get(&0x01)?) {
             return None;
         }
         let r = |a: u16| u16::from(s.registers.get(&a).copied().unwrap_or(0));
@@ -471,29 +492,31 @@ impl Sensor {
             return None;
         }
         let [lines, clocks] = s.generator?.map(|w| u128::from(w & 0xffff));
+        // A limit, not a length: the display's frame ends this one.
+        if timing.display_synced_lines.map(u128::from) == Some(lines) {
+            return None;
+        }
         let ticks = lines * clocks * u128::from(timing.ticks_per_second)
             / u128::from(timing.clock_hz.max(1));
         u64::try_from(ticks).ok().filter(|t| *t > 0)
     }
-    /// A frame of the sensor ended at `at` (its receiver's end of frame). In a timed readout
-    /// ([`FrameTiming`], [`GeneratorTiming`]) the sensor keeps the tick, so that models which process its
-    /// frames can follow them ([`Sensor::next_frame_end`]); in any other readout it forgets it.
-    pub fn note_frame_end(&self, at: u64) {
-        let mut s = self.0.lock().unwrap();
-        s.timed_frame_end = self.timed_frame_ticks(&s).map(|_| at);
-    }
-    /// In a timed readout ([`FrameTiming`], [`GeneratorTiming`]), after a frame of it has ended: the end of the
-    /// first of its frames that ends after `after`, at the programmed frame length from the
-    /// last one. `None` otherwise: the caller keeps its own stand-in clock.
-    pub fn next_frame_end(&self, after: u64) -> Option<u64> {
-        let s = self.0.lock().unwrap();
-        let frame = self.timed_frame_ticks(&s)?;
-        let last = s.timed_frame_end?;
-        if after < last {
-            return Some(last);
-        }
-        let frames = (after - last) / frame + 1;
-        last.checked_add(frames.checked_mul(frame)?)
+    /// The middle of the exposure of picture line `line` ([`exposed_line`]) in the frame being
+    /// delivered at `now`, not later than `now`. Outside a timed readout with a front register
+    /// it is `now`.
+    pub fn line_exposed_at(&self, now: u64, line: f64) -> u64 {
+        let middle = || {
+            let start = self.delivered_frame_start(now)?;
+            let s = self.0.lock().unwrap();
+            let timing = self.5.as_ref()?;
+            let r = |a: u16| f64::from(s.registers.get(&a).copied().unwrap_or(0));
+            let readout = *s.registers.get(&0x01)?;
+            let lines = f64::from(s.generator?[0] & 0xffff);
+            let shutter = r(timing.shutter) + 256. * r(timing.shutter.wrapping_add(1));
+            let middle = exposed_line(readout, lines, shutter, r(timing.front?), line);
+            let ticks = middle / lines * self.timed_frame_ticks(&s)? as f64;
+            start.checked_add_signed(ticks.round() as i64)
+        };
+        middle().map_or(now, |at| at.min(now))
     }
     /// The receiver started delivering a frame at `at`: it lasts `period` ticks to the next
     /// start and is read out for its first `active` ticks. Noted in every readout, timed or not.
@@ -513,20 +536,16 @@ impl Sensor {
     /// frame clock ([`Sensor::note_frame_start`]) in any readout; `None` while no frame is being
     /// delivered.
     pub fn delivered_frame_start(&self, at: u64) -> Option<u64> {
-        let clock = self.0.lock().unwrap().frame_clock?;
-        if at >= clock.start {
-            clock
-                .start
-                .checked_add((at - clock.start) / clock.period * clock.period)
+        let FrameClock { start, period, .. } = self.0.lock().unwrap().frame_clock?;
+        if at >= start {
+            start.checked_add((at - start) / period * period)
         } else {
-            clock
-                .start
-                .checked_sub((clock.start - at).div_ceil(clock.period) * clock.period)
+            start.checked_sub((start - at).div_ceil(period) * period)
         }
     }
     /// The end of the first frame the receiver delivers that ends after `after`, from its frame
     /// clock ([`Sensor::note_frame_start`]) in any readout; `None` while no frame is being
-    /// delivered. Unlike [`Sensor::next_frame_end`] it does not need a decoded frame length.
+    /// delivered.
     pub fn next_delivered_frame_end(&self, after: u64) -> Option<u64> {
         let clock = self.0.lock().unwrap().frame_clock?;
         let first = clock.start.checked_add(clock.active)?;
@@ -535,6 +554,12 @@ impl Sensor {
         }
         let frames = (after - first) / clock.period + 1;
         first.checked_add(frames.checked_mul(clock.period)?)
+    }
+    /// The end of the first frame the receiver delivers that starts after `at`, for a model that
+    /// takes whole frames from `at` on; `None` while no frame is being delivered.
+    pub fn first_delivered_frame_end(&self, at: u64) -> Option<u64> {
+        let started = self.delivered_frame_start(at)?;
+        self.next_delivered_frame_end(self.next_delivered_frame_end(started)?)
     }
     /// The exposure the sensor's programming selects ([`Command`] updates it from the gain
     /// registers, see [`exposure_of`]); shared with every clone, so other models (statistics,
@@ -634,6 +659,20 @@ impl Sensor {
             .copied()
             .or(s.still_raw)
     }
+    /// The still picture that holds `address`: its buffer address and how many pictures were
+    /// written there. The count changes when a new picture reuses the buffer.
+    pub fn still_written_at(&self, address: u64) -> Option<(u64, u64)> {
+        let s = self.0.lock().unwrap();
+        let picture = s
+            .still_raw
+            .iter()
+            .chain(s.earlier_still_raws.iter().rev())
+            .find(|r| (r.address..r.end()).contains(&address))?;
+        Some((
+            picture.address,
+            s.still_writes.get(&picture.address).copied().unwrap_or(0),
+        ))
+    }
     pub fn image_reg(&self, offset: u64) -> u32 {
         self.0
             .lock()
@@ -683,6 +722,11 @@ impl Sensor {
     pub fn timing(&self, cx: &mut Cx<'_>, start: bool) {
         let Some(routes) = self.1 else { return };
         let mut s = self.0.lock().unwrap();
+        // A held read-out ends its frame with no end-of-frame timing (see
+        // `Sensor::set_readout_held`).
+        if !start && s.readout_held {
+            return;
+        }
         // Global sensor timing remains active even without a RAW DMA buffer.
         // 1604184(event1) ->IRQ166 ->1603d98 ->imgdc32c6bd8/15ae.
         let pending = s.image.get(&0x144).copied().unwrap_or(0) | if start { 3 } else { 12 };
@@ -701,7 +745,7 @@ impl Sensor {
             cx.set_irq(irq, false);
         }
         if start
-            && let Some(irq) = self.10
+            && let Some(irq) = self.9
             && std::mem::take(&mut s.unit_running)
         {
             cx.set_irq(irq, true);
@@ -768,6 +812,54 @@ impl Sensor {
             exposure: self.relative_exposure(),
         })
     }
+    /// The picture two 16-bit RAW DMA units write together when the still channel is modelled
+    /// (see [`StillChannel`]): equal size and pitch, destinations half a pitch apart, and half
+    /// a pitch holds a line. The unit at the lower address has the even lines: only then does
+    /// one reader at half the pitch see the lines in order. X-H2S 7.30 RIFP reads so, from line
+    /// 132 and sample 36 of the lower address up to the last line of both units.
+    fn still_unit_picture(&self, s: &SensorState, channel: usize) -> Option<StillRaw> {
+        let still = self.3?;
+        let reg = |o| s.image.get(&o).copied().unwrap_or(0);
+        let unit = |base: u64| {
+            (
+                u64::from(reg(base + 0x10)) | (u64::from(reg(base + 0x0c) & 7) << 32),
+                (
+                    reg(base + 4) & 0x7fff,
+                    reg(base + 8) & 0x7fff,
+                    u64::from(reg(base + 0x18)),
+                ),
+            )
+        };
+        let bases = [[0x40, 0xc0][channel], [0xc0, 0x40][channel]];
+        let [(address, shape), (peer_address, peer_shape)] = bases.map(unit);
+        let (width, lines, stride) = shape;
+        let pitch = stride / 2;
+        if shape != peer_shape
+            || address == 0
+            || peer_address == 0
+            || width == 0
+            || lines == 0
+            || !stride.is_multiple_of(4)
+            || address.abs_diff(peer_address) != pitch
+            || pitch < u64::from(width) * 2
+            || bases.iter().any(|b| {
+                still.sixteen_bit_codes >> (reg(b + 0x1c) >> 16 & 7) & 1 == 0
+                    || reg(b + 0x14) & 7 != 0
+                    || reg(b + SECOND_LANE.enable) & 1 != 0
+            })
+        {
+            return None;
+        }
+        Some(StillRaw {
+            address: address.min(peer_address),
+            pitch,
+            width,
+            lines: lines * 2,
+            packed12: false,
+            phase: (0, 0),
+            exposure: self.relative_exposure(),
+        })
+    }
     pub fn frame(&self, cx: &mut Cx<'_>, channel: usize) -> Result<(), String> {
         let Some(routes) = self.1 else { return Ok(()) };
         let Some(dma) = routes.dma else { return Ok(()) };
@@ -816,7 +908,7 @@ impl Sensor {
             ));
         }
         let size = stride * u64::from(height - 1) + line;
-        if size > 128 * 1024 * 1024 {
+        if size > MAX_FUNCTIONAL_DMA_BYTES {
             return Err("receiver frame exceeds functional DMA limit".into());
         }
         if let Some((picture, scene)) = movie.zip(self.6) {
@@ -847,6 +939,10 @@ impl Sensor {
             } else {
                 s.movie_field = Some((channel, cx.now(), picture));
             }
+        } else if let Some((picture, still)) = self.still_unit_picture(&s, channel).zip(self.3) {
+            // The still channel's own frame records the picture.
+            let scene = (still.scene)(cx);
+            write_unit_lines(cx, &scene, channel, address, &picture, still.optical_black)?;
         } else if let Some(readout) = self.7.filter(|r| !packed12 && height >= r.min_lines) {
             let exposure = self.relative_exposure();
             let scene = (readout.scene)(cx);
@@ -962,7 +1058,7 @@ impl Sensor {
                 reg(0x08)
             ));
         }
-        if pitch * u64::from(lines - 1) + line > 128 * 1024 * 1024 {
+        if pitch * u64::from(lines - 1) + line > MAX_FUNCTIONAL_DMA_BYTES {
             return Err("still RAW frame exceeds functional DMA limit".into());
         }
         let second_lane = (s.second_programmed && reg(SECOND_LANE.enable) & 1 != 0).then(|| {
@@ -1023,6 +1119,16 @@ impl Sensor {
                 exposure,
             };
             (0, 0, picture, second)
+        } else if let Some(picture) = self.still_unit_picture(&s, still.channel) {
+            let (left, top) = write_unit_lines(
+                cx,
+                &scene,
+                still.channel,
+                address,
+                &picture,
+                still.optical_black,
+            )?;
+            (left, top, picture, false)
         } else {
             let (left, top) = write_scene(
                 cx,
@@ -1078,7 +1184,7 @@ impl Sensor {
         if s.still_raw.is_some_and(|last| {
             last.address == picture.address && last.pitch == picture.pitch && fields.is_some()
         }) {
-            s.still_raw = Some(picture);
+            s.replace_still_raw(picture);
         } else {
             s.record_still_raw(picture);
         }
@@ -1186,6 +1292,55 @@ fn write_scene(
             cx.ram_write(address + pitch * y as u64, bytes)
         },
     )?;
+    Ok((left, top))
+}
+/// Write the lines of `scene` that RAW DMA unit `channel`, with its destination at `address`,
+/// has in the 16-bit `picture` two units write together ([`Sensor::still_unit_picture`]): the
+/// even lines at the picture's address, otherwise the odd ones. The margins are those of the
+/// whole picture, as in [`write_scene`]. Returns the margins used.
+fn write_unit_lines(
+    cx: &mut Cx<'_>,
+    scene: &Scene,
+    channel: usize,
+    address: u64,
+    picture: &StillRaw,
+    optical_black: (u32, u32),
+) -> Result<(usize, usize), String> {
+    let (width, lines) = (picture.width as usize, picture.lines as usize);
+    let (left, top) = (optical_black.0 as usize, optical_black.1 as usize);
+    let (left, top) = if width > 2 * left && lines > 2 * top {
+        (left, top)
+    } else {
+        (0, 0)
+    };
+    let parity = usize::from(address != picture.address);
+    let line_address = |y: usize| picture.address + picture.pitch * y as u64;
+    let lit = picture.exposure * fujimod_emulator_imaging::frame::scene_luminance(cx);
+    let lut = xtrans::Response::xt5(lit).mosaic_lut();
+    let mut samples = xtrans::BLACK.to_le_bytes().repeat(width);
+    for y in (parity..top).step_by(2) {
+        cx.ram_write(line_address(y), &samples)?;
+    }
+    fujimod_emulator_imaging::frame::render_rgb_lines(
+        scene,
+        width - left,
+        lines - top,
+        |y, rgb| {
+            let y = y + top;
+            if y % 2 != parity {
+                return Ok(());
+            }
+            xtrans::mosaic_line_with(rgb, (y, left), &mut samples[2 * left..], &lut);
+            cx.ram_write(line_address(y), &samples)
+        },
+    )?;
+    cx.log(&format!(
+        "RAW DMA channel {channel}: {} lines of one {width}x{lines} X-Trans 16-bit scene at {:#x} \
+         pitch {:#x}, written by two units",
+        ["even", "odd"][parity],
+        picture.address,
+        picture.pitch
+    ));
     Ok((left, top))
 }
 /// Write the lines of `scene` that belong to one field of an interleaved packed 12-bit
@@ -1990,31 +2145,19 @@ mod tests {
         }
     }
 
-    /// A declared readout 0 is not selected by a register 0x01 that was never written (its
-    /// value before the firmware programs the sensor): frames keep the stand-in period.
-    #[test]
-    fn an_unwritten_readout_register_selects_no_declared_readout() {
-        let sensor = Sensor::new(None, gates((0x59, 4))).with_frame_timing(FrameTiming {
-            readout: 0,
-            line_ticks: 5,
-        });
-        assert_eq!(sensor.frame_ticks(100), 100);
-        sensor.note_frame_end(100);
-        assert_eq!(sensor.next_frame_end(100), None);
-        sensor.0.lock().unwrap().registers.insert(0x01, 0);
-        assert_eq!(sensor.frame_ticks(100), 20);
-    }
-
-    /// With a generator timing, frames of the declared readout last the generator's lines of
+    /// With a generator timing, frames of the declared readouts last the generator's lines of
     /// line clocks (low 16 bits of each word), once both are written; the still read-out
-    /// (shutter line 0 or 1), another readout and an unwritten generator keep the stand-in.
+    /// (shutter line 0 or 1), another readout, a register 0x01 that was never written and an
+    /// unwritten generator keep the stand-in.
     #[test]
     fn generator_timing_follows_the_programmed_lines_outside_the_still_readout() {
         let sensor = Sensor::new(None, gates((0x59, 4))).with_generator_timing(GeneratorTiming {
-            readout: 0,
+            readouts: vec![0, 3],
             shutter: 0x18,
             clock_hz: 4,
             ticks_per_second: 2,
+            display_synced_lines: None,
+            front: None,
         });
         let set = |register: u16, value: u8| {
             sensor.0.lock().unwrap().registers.insert(register, value);
@@ -2025,22 +2168,86 @@ mod tests {
         sensor.generator_write(0x194, 0x3_0010);
         sensor.generator_write(0x198, 0x7_0006);
         sensor.generator_write(0x19c, 0x1234);
+        sensor.0.lock().unwrap().registers.remove(&0x01);
+        assert_eq!(sensor.frame_ticks(100), 100);
+        set(0x01, 0);
         // 16 lines of 6 clocks at 4 Hz, in ticks of 2 a second.
         assert_eq!(sensor.frame_ticks(100), 48);
-        sensor.note_frame_end(1_000);
-        assert_eq!(sensor.next_frame_end(1_000), Some(1_048));
+        set(0x01, 3);
+        assert_eq!(sensor.frame_ticks(100), 48);
         set(0x18, 1);
         assert_eq!(sensor.frame_ticks(100), 100);
         set(0x19, 1);
         assert_eq!(sensor.frame_ticks(100), 48);
         set(0x01, 5);
         assert_eq!(sensor.frame_ticks(100), 100);
-        sensor.note_frame_end(2_000);
-        assert_eq!(sensor.next_frame_end(2_000), None);
+        // Only the declared length waits for the display, whatever the readout.
+        assert!(!sensor.waits_for_display());
+        let synced = Sensor::new(None, gates((0x59, 4))).with_generator_timing(GeneratorTiming {
+            readouts: vec![0],
+            shutter: 0x18,
+            clock_hz: 4,
+            ticks_per_second: 2,
+            display_synced_lines: Some(65500),
+            front: None,
+        });
+        assert!(!synced.waits_for_display());
+        synced.generator_write(0x194, 0x2_ffdc);
+        synced.generator_write(0x198, 0x1b_01a2);
+        assert!(synced.waits_for_display());
+        // Its line count is a limit: in the timed readout too it is no frame length.
+        synced
+            .0
+            .lock()
+            .unwrap()
+            .registers
+            .extend([(0x01, 0), (0x18, 0x40)]);
+        assert_eq!(synced.frame_ticks(100), 100);
+        synced.generator_write(0x194, 0x3_0010);
+        assert!(!synced.waits_for_display());
+        synced.generator_write(0x198, 0x7_0006);
+        assert_eq!(synced.frame_ticks(100), 48);
         // Without a declared generator timing the words are not kept.
         let plain = Sensor::new(None, gates((0x59, 4)));
         plain.generator_write(0x194, 10);
         assert_eq!(plain.0.lock().unwrap().generator, None);
+    }
+
+    /// The middle of a line's exposure is its read-out less half the exposed lines; it is the
+    /// asked time itself outside the timed readouts, and never after it.
+    #[test]
+    fn a_line_is_exposed_before_it_is_read() {
+        let sensor = Sensor::new(None, gates((0x59, 4))).with_generator_timing(GeneratorTiming {
+            readouts: vec![7, 35],
+            shutter: 0x18,
+            clock_hz: 1,
+            ticks_per_second: 1,
+            display_synced_lines: None,
+            front: Some(0x1d),
+        });
+        // 400 lines of 10 ticks; the exposure starts 2 x 150 lines into the frame.
+        sensor.generator_write(0x194, 400);
+        sensor.generator_write(0x198, 10);
+        let set = |register, value| {
+            sensor.0.lock().unwrap().registers.insert(register, value);
+        };
+        set(0x01, 7);
+        set(0x18, 150);
+        assert_eq!(sensor.line_exposed_at(12_000, 150.), 12_000);
+        sensor.note_frame_start(10_000, 4_000, 2_000);
+        assert_eq!(sensor.line_exposed_at(12_000, 150.), 11_000);
+        // The first line of the picture was exposed before the frame started.
+        assert_eq!(sensor.line_exposed_at(12_000, 0.), 9_500);
+        assert_eq!(sensor.line_exposed_at(12_000, 300.), 12_000);
+        // 2 x 10 + 31 lines in front of the picture.
+        set(0x1d, 10);
+        assert_eq!(sensor.line_exposed_at(12_000, 150.), 11_510);
+        // 4 x 10 + 31 lines in front, and the exposure starts 4 x 50 lines into the frame.
+        set(0x01, 35);
+        set(0x18, 50);
+        assert_eq!(sensor.line_exposed_at(12_000, 150.), 11_210);
+        set(0x01, 8);
+        assert_eq!(sensor.line_exposed_at(12_000, 150.), 12_000);
     }
 
     /// The X-T4 exposure law: a live frame exposes its readout's length less the shutter line,
@@ -2380,6 +2587,60 @@ mod tests {
         assert!(host.ram.is_empty());
     }
     #[test]
+    fn a_held_readout_ends_its_frames_with_no_end_of_frame_timing() {
+        // X-T3 5.11 routes: frame start timing on GIC 102, end of frame on GIC 100, the
+        // frame start pulse on GIC 101.
+        let sensor = Sensor::new(
+            Some(ImageRoutes {
+                dma: None,
+                timing: [102, 100],
+                line_stride: false,
+                frame_start_pulse: Some(101),
+            }),
+            gates((0x51, 8)),
+        );
+        let mut command = Command::new(0xfff6c000, sensor.clone(), 17).unwrap();
+        let mut host = RecordingHost::default();
+        command.write(&mut Cx::new(&mut host, 0, 0, 0), 0xfff6c140, 4, 15);
+        let level = |host: &RecordingHost, line| {
+            host.irqs
+                .iter()
+                .rev()
+                .find(|(i, _)| *i == line)
+                .is_some_and(|&(_, high)| high)
+        };
+        sensor.set_readout_held(true);
+        assert!(sensor.readout_held());
+        // The frame still starts: its timing line and its pulse.
+        sensor.timing(&mut Cx::new(&mut host, 0, 0, 0), true);
+        assert!(level(&host, 102));
+        assert!(host.irqs.contains(&(101, true)));
+        command.write(&mut Cx::new(&mut host, 0, 0, 0), 0xfff6c144, 4, 3);
+        // It ends with no end-of-frame timing.
+        let before = host.irqs.len();
+        sensor.timing(&mut Cx::new(&mut host, 0, 0, 0), false);
+        assert!(!host.irqs[before..].iter().any(|&(i, _)| i == 100));
+        assert!(!level(&host, 100));
+        assert_eq!(
+            command.read(&mut Cx::new(&mut host, 0, 0, 0), 0xfff6c144, 4),
+            0
+        );
+        // Released, frames end with it again.
+        sensor.set_readout_held(false);
+        sensor.timing(&mut Cx::new(&mut host, 0, 0, 0), false);
+        assert!(level(&host, 100));
+        assert_eq!(
+            command.read(&mut Cx::new(&mut host, 0, 0, 0), 0xfff6c144, 4),
+            12
+        );
+        // The hold is sensor state: it is saved and restored with it.
+        sensor.set_readout_held(true);
+        let state = serde_json::to_value(&*sensor.0.lock().unwrap()).unwrap();
+        assert_eq!(state["readout_held"], true);
+        let restored: SensorState = serde_json::from_value(state).unwrap();
+        assert!(restored.readout_held);
+    }
+    #[test]
     fn frame_start_pulse_is_an_edge_at_every_frame_start_without_enable_or_status() {
         let sensor = Sensor::new(
             Some(ImageRoutes {
@@ -2701,6 +2962,129 @@ mod tests {
         assert_ne!(line(&host, 2), vec![0x55; 24]);
         assert_eq!(sensor.image_reg(0xe4), 2);
     }
+    /// A sensor with the still channel on unit 1, movie lanes on, `optical_black` margins and
+    /// both units programmed as `(address, pitch)` for 24 samples x 8 lines, format code 5.
+    fn two_units(units: [(u32, u32); 2], optical_black: (u32, u32)) -> (Sensor, RecordingHost) {
+        let sensor = Sensor::new(
+            Some(ImageRoutes {
+                dma: Some([162, 163]),
+                timing: [166, 164],
+                line_stride: true,
+                frame_start_pulse: None,
+            }),
+            gates((0x59, 4)),
+        )
+        .with_still_channel(StillChannel {
+            channel: 1,
+            sixteen_bit_codes: 1 << 5,
+            scene: bars,
+            optical_black,
+        })
+        .with_interleaved_raw12(bars);
+        let mut host = RecordingHost {
+            ram: vec![0x55; 0x800],
+            ram_base: 0x1_0000_0000,
+            ..Default::default()
+        };
+        for (base, (address, pitch)) in [0x40, 0xc0].into_iter().zip(units) {
+            for (offset, value) in [
+                (0x04, 24),
+                (0x08, 8),
+                (0x0c, 1),
+                (0x10, address),
+                (0x18, pitch),
+                (0x1c, 5 << 16),
+                (0x20, 0xf),
+                (0x00, 1),
+            ] {
+                sensor.image_write(&mut Cx::new(&mut host, 0, 0, 0), base + offset, value);
+            }
+        }
+        (sensor, host)
+    }
+    fn two_unit_frame(sensor: &Sensor, host: &mut RecordingHost) {
+        for channel in 0..2 {
+            sensor.frame_start(channel);
+        }
+        for channel in 0..2 {
+            sensor.frame(&mut Cx::new(host, 0, 0, 0), channel).unwrap();
+        }
+    }
+    /// X-H2S 7.30: two 16-bit units half a pitch apart hold every other line of one scene,
+    /// the lower address the even ones, whichever unit has it. Nothing of the ramp is left.
+    #[test]
+    fn two_16_bit_still_units_half_a_pitch_apart_share_one_scene() {
+        const BASE: u64 = 0x1_0000_0000;
+        let (pitch, width, lines) = (0x34usize, 24u32, 16u32);
+        for black in [(0, 0), (6, 6)] {
+            for units in [[(0x34, 0x68), (0, 0x68)], [(0, 0x68), (0x34, 0x68)]] {
+                let (sensor, mut host) = two_units(units, black);
+                two_unit_frame(&sensor, &mut host);
+                // The same picture written as one frame of all the lines.
+                let mut whole = RecordingHost {
+                    ram: vec![0x55; 0x800],
+                    ram_base: BASE,
+                    ..Default::default()
+                };
+                super::write_scene(
+                    &mut Cx::new(&mut whole, 0, 0, 0),
+                    &fujimod_emulator_imaging::frame::Scene::Bars,
+                    (BASE, pitch as u64),
+                    (width, lines),
+                    false,
+                    black,
+                    xtrans::Response::xt5(1.),
+                )
+                .unwrap();
+                assert!(host.ram == whole.ram, "units {units:x?} black {black:?}");
+                let picture = StillRaw {
+                    address: BASE,
+                    pitch: pitch as u64,
+                    width,
+                    lines,
+                    ..Default::default()
+                };
+                assert_eq!(sensor.still_raw(), Some(picture));
+                assert!(sensor.0.lock().unwrap().earlier_still_raws.is_empty());
+                // A reader at half the unit pitch, from an odd line, finds it.
+                let inside = BASE + 3 * pitch as u64 + 12;
+                assert!(picture.contains(inside, pitch as u64));
+                assert_eq!(
+                    (sensor.image_reg(0x64), sensor.image_reg(0xe4)),
+                    (1, 2),
+                    "each unit reports its own frame"
+                );
+            }
+        }
+    }
+    /// Units that aren't exactly half a pitch apart stay two frames (the still channel's scene
+    /// and the ramp), and packed 12-bit units stay one movie picture beside the still channel.
+    #[test]
+    fn other_two_unit_layouts_keep_their_frames() {
+        const BASE: u64 = 0x1_0000_0000;
+        let (sensor, mut host) = two_units([(0x400, 0x68), (0, 0x68)], (0, 0));
+        two_unit_frame(&sensor, &mut host);
+        assert_eq!(&host.ram[0x400..0x408], &[0, 0, 31, 0, 62, 0, 93, 0]);
+        assert_eq!(&host.ram[0x34..0x68], &[0x55; 0x34]);
+        assert_eq!(
+            sensor.still_raw(),
+            Some(StillRaw {
+                address: BASE,
+                pitch: 0x68,
+                width: 24,
+                lines: 8,
+                ..Default::default()
+            })
+        );
+        // Half a pitch (40 bytes) holds a packed 12-bit line of 36 bytes, not a 16-bit one.
+        let (sensor, _) = two_units([(40, 80), (0, 80)], (0, 0));
+        let s = sensor.0.lock().unwrap();
+        assert!(sensor.still_unit_picture(&s, 0).is_none());
+        assert!(sensor.still_unit_picture(&s, 1).is_none());
+        let movie = sensor.movie_picture(&s, 0, BASE + 40, 24, 8, 80).unwrap();
+        assert!(movie.packed12);
+        assert_eq!((movie.address, movie.pitch, movie.lines), (BASE, 40, 16));
+    }
     trait RevFind {
         fn rev_find(&self, irq: u32) -> bool;
     }
@@ -2831,6 +3215,168 @@ mod tests {
         sensor.image_write(&mut Cx::new(&mut host, 0, 0, 0), 0x58, 4);
         sensor.frame_start(0);
         assert!(sensor.frame(&mut Cx::new(&mut host, 0, 0, 0), 0).is_err());
+    }
+    #[test]
+    fn functional_dma_limit_accepts_medium_format_frames_and_refuses_above_256_mib() {
+        #[derive(Default)]
+        struct CountingHost {
+            ram_base: u64,
+            ram_len: u64,
+            writes: usize,
+            max_end: u64,
+            irqs: Vec<(u32, bool)>,
+        }
+        impl fujimod_emulator_devices::Host for CountingHost {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn schedule(&mut self, _: usize, _: u64, _: u64) {}
+            fn set_irq(&mut self, line: u32, level: bool) {
+                self.irqs.push((line, level));
+            }
+            fn raise_irq(&mut self, _: usize, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_core_irq(&mut self, _: usize, _: u32, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn reset_core(&mut self, _: usize, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn ram_read(&self, _: u64, out: &mut [u8]) -> Result<(), String> {
+                out.fill(0);
+                Ok(())
+            }
+            fn ram_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+                let end = address
+                    .checked_add(bytes.len() as u64)
+                    .ok_or("RAM write overflow")?;
+                if address < self.ram_base || end > self.ram_base + self.ram_len {
+                    return Err("outside RAM".into());
+                }
+                self.writes += 1;
+                self.max_end = self.max_end.max(end);
+                Ok(())
+            }
+            fn record(&mut self, _: fujimod_emulator_devices::Record) {}
+        }
+
+        let base_addr = 0x1000_0000u64;
+        let medium_format_stride = 204 * 1024 * 1024u32; // >128 MiB, <256 MiB (~204 MiB GFX frame)
+        let oversized_stride = 256 * 1024 * 1024u32; // stride * (2 - 1) + 8 > 256 MiB
+
+        // Receiver DMA path: accepts ~204 MiB frame and refuses >256 MiB.
+        let receiver = Sensor::new(
+            Some(ImageRoutes {
+                dma: Some([97, 98]),
+                timing: [102, 100],
+                line_stride: true,
+                frame_start_pulse: None,
+            }),
+            gates((0x59, 4)),
+        );
+        let mut host = CountingHost {
+            ram_base: base_addr,
+            ram_len: 300 * 1024 * 1024,
+            ..Default::default()
+        };
+        for (offset, value) in [
+            (0x40, 1),
+            (0x44, 4),
+            (0x48, 2),
+            (0x50, base_addr as u32),
+            (0x58, medium_format_stride),
+            (0x60, 1),
+        ] {
+            receiver.image_write(&mut Cx::new(&mut host, 0, 0, 0), offset, value);
+        }
+        receiver.frame_start(0);
+        receiver.frame(&mut Cx::new(&mut host, 0, 0, 0), 0).unwrap();
+        assert_eq!(host.writes, 2);
+        assert_eq!(
+            host.max_end,
+            base_addr + u64::from(medium_format_stride) + 8
+        );
+        assert!(host.irqs.iter().rev().find(|(i, _)| *i == 97).unwrap().1);
+
+        receiver.image_write(&mut Cx::new(&mut host, 0, 0, 0), 0x58, oversized_stride);
+        receiver.frame_start(0);
+        let err = receiver
+            .frame(&mut Cx::new(&mut host, 0, 0, 0), 0)
+            .unwrap_err();
+        assert!(
+            err.contains("receiver frame exceeds functional DMA limit"),
+            "{err}"
+        );
+
+        // Still RAW DMA path: accepts ~204 MiB frame and refuses >256 MiB.
+        let still = Sensor::new(
+            Some(ImageRoutes {
+                dma: Some([97, 98]),
+                timing: [102, 100],
+                line_stride: true,
+                frame_start_pulse: None,
+            }),
+            gates((0x59, 4)),
+        )
+        .with_still_channel(StillChannel {
+            channel: 1,
+            sixteen_bit_codes: 1 << 5,
+            scene: bars,
+            optical_black: (0, 0),
+        });
+        let mut still_host = CountingHost {
+            ram_base: base_addr,
+            ram_len: 300 * 1024 * 1024,
+            ..Default::default()
+        };
+        for (offset, value) in [
+            (0xdc, 5 << 16),
+            (0xc4, 4),
+            (0xc8, 2),
+            (0xcc, 0),
+            (0xd0, base_addr as u32),
+            (0xd4, 0),
+            (0xd8, medium_format_stride),
+            (0xe0, 2),
+            (0xc0, 1),
+        ] {
+            still.image_write(&mut Cx::new(&mut still_host, 0, 0, 0), offset, value);
+        }
+        still.frame_start(1);
+        still
+            .frame(&mut Cx::new(&mut still_host, 0, 0, 0), 1)
+            .unwrap();
+        assert_eq!(still_host.writes, 2);
+        assert_eq!(
+            still_host.max_end,
+            base_addr + u64::from(medium_format_stride) + 8
+        );
+        assert!(
+            still_host
+                .irqs
+                .iter()
+                .rev()
+                .find(|(i, _)| *i == 98)
+                .unwrap()
+                .1
+        );
+
+        for (offset, value) in [
+            (0xdc, 5 << 16),
+            (0xd0, base_addr as u32),
+            (0xd8, oversized_stride),
+        ] {
+            still.image_write(&mut Cx::new(&mut still_host, 0, 0, 0), offset, value);
+        }
+        still.frame_start(1);
+        let err = still
+            .frame(&mut Cx::new(&mut still_host, 0, 0, 0), 1)
+            .unwrap_err();
+        assert!(
+            err.contains("still RAW frame exceeds functional DMA limit"),
+            "{err}"
+        );
     }
     #[test]
     fn packet_lists_read_gate_cancel_and_exact_deadline_are_program_independent() {

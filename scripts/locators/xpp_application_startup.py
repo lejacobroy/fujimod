@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 NOR_OFFSET = 0x25C
@@ -48,7 +49,7 @@ SCHEMA = "https://fujimod.com/schemas/application-startup.generated.schema.json"
 
 
 def words(data: bytes, offset: int, count: int) -> tuple[int, ...]:
-    return struct.unpack_from(f"<{count}I", data, offset)
+    return cast(tuple[int, ...], struct.unpack_from(f"<{count}I", data, offset))
 
 
 def inner_header(data: bytes) -> tuple[int, int, int]:
@@ -90,12 +91,12 @@ def overlay(nor: bytes) -> tuple[int, int]:
     # The overlay table starts with a pointer to its 6-word entries, then the
     # base and size of the whole bank.
     header = table_ram(nor, pointer)
-    return words(nor, header + 4, 2)
+    return cast(tuple[int, int], words(nor, header + 4, 2))
 
 
 def image(
     dat: bytes, nor_offset: int, address: int, data: bytes, encoding: str
-) -> dict:
+) -> dict[str, object]:
     return {
         "address": address,
         "size": len(data),
@@ -105,7 +106,7 @@ def image(
     }
 
 
-def handoff_block(handoff: dict) -> bytes:
+def handoff_block(handoff: dict[str, Any]) -> bytes:
     """The declared handoff block: fill bytes with the named words over them."""
     block = bytearray([handoff["fill"]] * handoff["size"])
     for word in handoff["words"]:
@@ -113,12 +114,14 @@ def handoff_block(handoff: dict) -> bytes:
     return bytes(block)
 
 
-def startup(body: dict, firmware: dict, dat: bytes, tool: Path) -> dict:
+def startup(
+    body: dict[str, Any], firmware: dict[str, Any], dat: bytes, tool: Path
+) -> dict[str, object]:
     if hashlib.sha256(dat).hexdigest() != firmware["update"]["sha256"]:
         raise SystemExit("update does not match the firmware record")
     nor = bytes(byte ^ 0xFF for byte in dat[NOR_OFFSET:])
     table = rows(nor)
-    images: list[dict] = []
+    images: list[dict[str, object]] = []
     decoded: dict[int, bytes] = {}
 
     def raw(row: tuple[int, ...]) -> None:

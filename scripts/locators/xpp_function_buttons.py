@@ -129,8 +129,7 @@ def port_value(value: int, source: list[int], target: list[int], keys: set[int])
 
 def setting_names(body: str, version: str) -> dict[str, int]:
     path = record_folder(body, version) / "ui-setting-names.generated.json"
-    names: dict[str, int] = json.loads(path.read_text())["ui_setting_names"]
-    return names
+    return cast(dict[str, int], json.loads(path.read_text())["ui_setting_names"])
 
 
 def main() -> None:

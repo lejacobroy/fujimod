@@ -30,6 +30,7 @@ import json
 import struct
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -89,13 +90,15 @@ def value_address(image: Image, routine: int, setting: int) -> int:
     return reader.reads.pop()
 
 
-def button_offset(image: Image, record: dict, settings: dict[str, int]) -> int:
+def button_offset(
+    image: Image, record: dict[str, Any], settings: dict[str, int]
+) -> int:
     """The first function button's offset in the main profile record."""
     language = record["settings"]["language"]
     require(language["store"] == "main", "the language is not in the main profile")
     routine = getter(image)
     return (
-        language["offset"]
+        cast(int, language["offset"])
         + value_address(image, routine, settings[BUTTON])
         - value_address(image, routine, settings[LANGUAGE])
     )
@@ -126,7 +129,8 @@ def port_value(value: int, source: list[int], target: list[int], keys: set[int])
 
 def setting_names(body: str, version: str) -> dict[str, int]:
     path = record_folder(body, version) / "ui-setting-names.generated.json"
-    return json.loads(path.read_text())["ui_setting_names"]
+    names: dict[str, int] = json.loads(path.read_text())["ui_setting_names"]
+    return names
 
 
 def main() -> None:

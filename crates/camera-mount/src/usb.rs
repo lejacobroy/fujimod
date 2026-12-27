@@ -1,7 +1,7 @@
 //! The worker releases idle ff80 sessions. Consecutive large reads may share
 //! one bounded burst; every file handle is closed before its reply.
-use crate::{Device, Region, Result, transport::Transport};
-use fujimod_catalog::ReferenceCatalog;
+use crate::{Device, Region, Result};
+use fujimod_catalog::{ReferenceCatalog, ResolvedSelection};
 use fujimod_catalog_bulk::FirmwareBulk;
 use fujimod_usb::{
     connection::{self, Connection, DeviceFilter, InterfaceSelection, TransferOptions},
@@ -17,6 +17,7 @@ use fujimod_usb::{
         memory,
     },
 };
+use fujimod_workflows::transport::Transport;
 use futures_lite::future::block_on;
 use std::{
     num::NonZeroU32,
@@ -619,6 +620,17 @@ impl UsbDevice {
             firmware
         };
         let selected = catalog.resolve_firmware(&firmware)?;
+        Self::connect_selected(selected, device_id, limits, flash_reader, hold)
+    }
+
+    /// `connect` for a firmware already resolved in the catalog.
+    fn connect_selected(
+        selected: ResolvedSelection,
+        device_id: Option<String>,
+        limits: DebugMemoryLimits,
+        flash_reader: Option<std::path::PathBuf>,
+        hold: bool,
+    ) -> std::result::Result<(Self, Vec<Region>), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(capability) = &selected.card_files {
             capability.validate()?;
         }

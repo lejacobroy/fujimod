@@ -41,3 +41,22 @@ fn frame_timing_needs_the_imaging_wiring_and_a_clock() {
     board["imaging_frame_timing"]["extra"] = json!(1);
     assert!(serde_json::from_value::<fujimod_emulator_xp4_board::Definition>(board).is_err());
 }
+/// The display whose frames start the sensor's must be a declared LCDC: with any other address the
+/// sensor would run free without a word.
+#[test]
+fn a_display_sync_names_a_declared_lcdc() {
+    const LCDC: u64 = 0xfffa_9000;
+    let mut board = input();
+    board["imaging"] = imaging();
+    board["imaging_frame_timing"] = timing(72_000_000);
+    board["imaging_frame_timing"]["display_sync"] =
+        json!({"lines": 65500, "display": LCDC, "frame_ticks": 900_900});
+    let open = |board: &Value| support::open(serde_json::from_value(board.clone()).unwrap());
+    let error = open(&board).err().unwrap();
+    assert!(error.contains("no declared LCDC"), "{error}");
+    board["lcdc"] = json!([[LCDC, 2, 117, 118, "abgr8888-straight", null, null]]);
+    assert!(open(&board).is_ok());
+    board["imaging_frame_timing"]["display_sync"]["display"] = json!(LCDC + 0x1000);
+    let error = open(&board).err().unwrap();
+    assert!(error.contains("0xfffaa000"), "{error}");
+}

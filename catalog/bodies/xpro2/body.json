@@ -138,7 +138,8 @@
             "register": 84,
             "value": 1
           }
-        ]
+        ],
+        "frame_bytes": null
       },
       "flash_aperture": {
         "basis": "The stock X-Pro2 update supplies the inverted NOR contents at DAT offset 0x25c. The application profile starts with the update contents and no captured settings or calibration.",

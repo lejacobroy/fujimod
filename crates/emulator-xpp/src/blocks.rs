@@ -41,11 +41,12 @@
 //! word when they do not overlap the status bit (0xfffc4000: +0x3c bit 20
 //! idle, bit 0 done; 0xfffc3000: +0xdc 0x01000100 idle, bit 0 done, which
 //! its handler 0xcce510 clears through 0xc6d580). A job with neither a status
-//! nor a stop bit is a pulse job: when it finishes, its start bit reads clear
+//! nor a stop bit normally pulses its IRQ: when it finishes, its start bit reads clear
 //! again and its edge line pulses once, with nothing to acknowledge (XP4
 //! X-T3 5.11 0xfffa8000: 0x1091630 sets +0x04 bit 0 and returns, GIC 144's
 //! handler 0x1090e24 reads no register; 0x1091150 instead polls bit 0 back
-//! to 0). What a job computes is not modeled.
+//! to 0). At 0xfffe0000 the line instead stays high until an external
+//! reset through the gate controller. What a job computes is not modeled.
 //!
 //! A block may declare [`Command`]s: writing exactly a command's value to its
 //! word sets the declared field of a status word, which otherwise reads back
@@ -189,8 +190,91 @@ pub struct Job {
 pub struct MovieOutput {
     pub output: usize,
 }
+/// X-T20 2.11 merge engine at [`MERGE_BASE`]: a job that blends its
+/// programmed input planes into the output plane when it finishes
+/// (see [`merge_decode`] for the register law; the blend formula is
+/// an assumption, marked there).
+#[derive(Clone, Copy, Debug)]
+pub struct Merge;
+/// X-T20 2.11 merge engine register window (multiple-exposure merge,
+/// driver 0x155c148..0x155e158 in section 6).
+pub const MERGE_BASE: u64 = 0xfffd_2000;
+const MERGE_MODE: u64 = 0x008;
+const MERGE_DIMS: u64 = 0x044;
+const MERGE_WEIGHT: u64 = 0x054;
+const MERGE_OUTPUT: u64 = 0x03c;
+const MERGE_STATUS: u64 = 0x098;
+const MERGE_STATUS_MASK: u32 = (1 << 18) | 4;
+/// A merge job decodes the stock multiple-exposure register file:
+/// input count in the mode pack (+0x08 bits 6..4), per-input
+/// (address, width) word pairs at +0x10..+0x34, output pair at
+/// +0x3c/+0x40, dimensions (width low 14 bits, height bits 16..29)
+/// at +0x44, and one weight per input of a two-input job in +0x54
+/// (bits 9..0 the first input, bits 25..16 the second; stock writes
+/// 0x00800080) — all measured from the stock job's register writes on
+/// the graph board (2026-12-13). The blend formula itself is an
+/// assumption: out = (w0*in0 + w1*in1 + 128) >> 8, saturated, with
+/// 0x100 as unity. The hardware's arithmetic per mode byte is not
+/// decoded yet; the stock weights 0x80/0x80 give the plain average.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MergeJob {
+    pub inputs: [u64; 5],
+    pub count: u32,
+    pub output: u64,
+    pub width: u64,
+    pub height: u64,
+    pub weights: [u32; 2],
+}
+/// Decode a merge job from a register file; `None` for jobs this model
+/// completes without computing (fewer than two inputs, no output, or
+/// no dimensions).
+pub fn merge_decode(words: &BTreeMap<u64, u32>) -> Option<MergeJob> {
+    let word = |o: u64| words.get(&o).copied().unwrap_or(0);
+    let count = (word(MERGE_MODE) >> 4) & 7;
+    if !(2..=5).contains(&count) {
+        return None;
+    }
+    let mut inputs = [0u64; 5];
+    for (i, slot) in inputs.iter_mut().enumerate().take(count as usize) {
+        *slot = u64::from(word(0x10 + 8 * i as u64));
+        if *slot == 0 {
+            return None;
+        }
+    }
+    let dims = word(MERGE_DIMS);
+    let width = u64::from(dims & 0x3fff);
+    let height = u64::from((dims >> 16) & 0x3fff);
+    let output = u64::from(word(MERGE_OUTPUT));
+    if width == 0 || height == 0 || output == 0 {
+        return None;
+    }
+    let packed = word(MERGE_WEIGHT);
+    let weights = [packed & 0x3ff, (packed >> 16) & 0x3ff];
+    Some(MergeJob {
+        inputs,
+        count,
+        output,
+        width,
+        height,
+        weights,
+    })
+}
+/// One blended byte: each input scaled by its weight (0x100 = unity),
+/// summed, rounded and saturated.
+pub fn merge_blend(weights: [u32; 2], first: u8, second: u8) -> u8 {
+    let sum = weights[0] * u32::from(first) + weights[1] * u32::from(second) + 128;
+    (sum >> 8).min(255) as u8
+}
 /// X-T20 2.11 playback display engine register window.
 pub const MOVIE_OUTPUT_BASE: u64 = 0xfffd_5000;
+
+// GIC 145 is acknowledged by a reset outside this block.
+const WINDOW_BASE: u64 = 0xfffe_0000;
+
+// On the XPP input block the driver starts a transfer with +4 bit 0,
+// then clears only bit 16 by read-modify-write during shutdown. Leaving
+// the strobe latched launches an extra transfer on that shutdown write.
+const INPUT_CONTROL_BASE: u64 = 0xfff7_0000;
 /// Host output index of the movie display, separate from the panel OSD output.
 pub const MOVIE_OUTPUT: usize = 1;
 const MOVIE_LUMA: u64 = 0x008;
@@ -282,7 +366,11 @@ const DEVELOP_RAW_OUTPUT: u32 = 0x010c_0c02;
 /// past its own source. What the pass changes is not decoded; it is declared
 /// to keep the picture, with output line `y` from input line `y + 1` like
 /// the RAW pass, which puts an ACROS conversion on the shot's lines.
-const DEVELOP_PICTURE_PASS: u32 = 0x013a_3a01;
+///
+/// X-H1 2.15 runs the same pass after developing a shot, with the same
+/// source and destination geometry and mode 0x01343401. Developing that
+/// input as a mosaic instead turns every still's colors wrong.
+const DEVELOP_PICTURE_PASSES: [u32; 2] = [0x013a_3a01, 0x0134_3401];
 const RESIZE_INPUT: u64 = 0x08;
 const RESIZE_OUTPUT: u64 = 0x14;
 const RESIZE_STEP_X: u64 = 0x18;
@@ -385,6 +473,9 @@ struct State {
     audio_converted: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     audio_skipped: u64,
+    /// Merge jobs completed without computing (other modes/geometries).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    merge_skipped: u64,
 }
 const BUFFER: u64 = 0xc0;
 const WIDTH: u64 = 0xc4;
@@ -403,6 +494,7 @@ pub struct Block {
     job: Option<Job>,
     work: Option<Work>,
     movie: Option<MovieOutput>,
+    merge: Option<Merge>,
     /// Lines and the Y0 Y1 Cb Cr pixel pair of a uniform live-view image.
     image: Option<(u32, Picture)>,
     /// (offset, value) of words that read a fixed value whatever is written.
@@ -480,6 +572,7 @@ impl Block {
             job: None,
             work: None,
             movie: None,
+            merge: None,
             image: None,
             fixed: Vec::new(),
             commands: Vec::new(),
@@ -525,6 +618,20 @@ impl Block {
             return Err("Invalid X-Processor Pro movie output".into());
         }
         self.movie = Some(MovieOutput { output });
+        Ok(self)
+    }
+    /// Blend the programmed planes when a job finishes.
+    pub fn with_merge(mut self) -> Result<Self, String> {
+        if self.job.is_none() {
+            return Err("Invalid X-Processor Pro merge engine".into());
+        }
+        // The driver polls +0x98 bits 18 and 2 both before starting a job
+        // (flags path 0x155be24: the device must report ready) and in
+        // cleanup after it (0x155bf40): read_word() reports them set
+        // whenever no job is due, clear while one runs. Completion is
+        // the level IRQ, dropped when the handler writes +0x9c bit 0
+        // (see write()).
+        self.merge = Some(Merge);
         Ok(self)
     }
     /// Data the job moves when it finishes.
@@ -708,7 +815,7 @@ impl Block {
                 let (lines, width) = crate::development::size(word(DEVELOP_SIZE));
                 let source = address(DEVELOP_SOURCE);
                 let source_stride = stride(DEVELOP_SOURCE_STRIDE);
-                if word(DEVELOP_MODE) == DEVELOP_PICTURE_PASS {
+                if DEVELOP_PICTURE_PASSES.contains(&word(DEVELOP_MODE)) {
                     // Packed 4:2:2: four bytes per pixel pair.
                     let row = 4 * width.div_ceil(2);
                     let picture = cx.ram_bytes(source, source_stride * (lines - 1) + row)?;
@@ -1226,6 +1333,17 @@ impl Block {
         if let Some(&(_, value)) = self.fixed.iter().find(|(o, _)| *o == offset) {
             return value;
         }
+        if self.merge.is_some() && offset == MERGE_STATUS {
+            // Completion bits read set only while no job is due (the
+            // driver's pre-start and cleanup polls both wait on them).
+            let written = self.state.words.get(&offset).copied().unwrap_or(0);
+            return written & !MERGE_STATUS_MASK
+                | if self.state.due.is_some() {
+                    0
+                } else {
+                    MERGE_STATUS_MASK
+                };
+        }
         let mut idle = self
             .idle
             .iter()
@@ -1245,6 +1363,39 @@ impl Block {
         self.state.words.get(&offset).copied().unwrap_or(0) & !self.stopped_mask(offset) | idle
     }
     /// Publish the movie engine's padded I420 frame as one host scanout.
+    /// Finish a merge job: blend the programmed input planes into the
+    /// output plane in emulated RAM (chunked, so an output aliasing an
+    /// input is safe). Jobs the decode refuses complete uncomputed
+    /// and are counted in `merge_skipped`.
+    fn run_merge(&mut self, cx: &mut Cx<'_>) -> Result<(), String> {
+        let Some(job) = merge_decode(&self.state.words) else {
+            self.state.merge_skipped += 1;
+            return Ok(());
+        };
+        let bytes = (job.width * job.height * 2) as usize;
+        const CHUNK: usize = 1 << 20;
+        for start in (0..bytes).step_by(CHUNK) {
+            let len = CHUNK.min(bytes - start);
+            let mut planes = Vec::with_capacity(job.count as usize);
+            for &addr in job.inputs.iter().take(job.count as usize) {
+                planes.push(cx.ram_bytes(addr + start as u64, len)?);
+            }
+            let mut out = vec![0u8; len];
+            if job.count == 2 {
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = merge_blend(job.weights, planes[0][i], planes[1][i]);
+                }
+            } else {
+                let count = job.count;
+                for (i, byte) in out.iter_mut().enumerate() {
+                    let sum: u32 = planes.iter().map(|p| u32::from(p[i])).sum();
+                    *byte = ((sum + count / 2) / count) as u8;
+                }
+            }
+            cx.ram_write(job.output + start as u64, &out)?;
+        }
+        Ok(())
+    }
     fn scan_movie(&mut self, cx: &mut Cx<'_>, movie: MovieOutput) -> Result<(), String> {
         let word = |offset| self.state.words.get(&offset).copied().unwrap_or(0);
         let width = u64::from(word(MOVIE_WIDTH));
@@ -1323,6 +1474,27 @@ impl Device for Block {
             }
             return;
         }
+        // A driver resets an engine by clearing the ready bit beside the start
+        // bit. The word still carries the start bit of the last job: the reset
+        // starts nothing and drops it, so a later change of the word's other
+        // fields starts nothing either (X-T20 development engines: reset
+        // 0x1558e90 and 0x1557d78, fields 0x1558ef0, start 0x1559450).
+        let value = match (self.job, self.offset(address, size)) {
+            (Some(job), Some(offset)) if offset == job.start.0 => {
+                let kept = self.state.words.get(&offset).copied().unwrap_or(0) & job.start.1;
+                let reset = kept != 0
+                    && self.state.due.is_none()
+                    && self.idle.iter().any(|&(word, mask)| {
+                        word == offset && value & u64::from(mask) != u64::from(mask)
+                    });
+                if reset {
+                    value & !u64::from(job.start.1)
+                } else {
+                    value
+                }
+            }
+            _ => value,
+        };
         if let (Some(job), Some(offset), Ok(value)) =
             (self.job, self.offset(address, size), u32::try_from(value))
         {
@@ -1332,6 +1504,13 @@ impl Device for Block {
                 && self.state.status != 0
             {
                 self.state.status = 0;
+                cx.set_irq(job.irq, false);
+            }
+            // Merge engine: the handler acknowledges by writing +0x9c
+            // bit 0 (setter 0x155d03c via 0x155b628 in handler 0x155b6fc);
+            // drop the level IRQ there. The status bits stay set for the
+            // cleanup poll.
+            if self.merge.is_some() && offset == 0x9c && value & 1 != 0 {
                 cx.set_irq(job.irq, false);
             }
             if job.status.is_some_and(|s| s.0 == offset) {
@@ -1374,7 +1553,12 @@ impl Device for Block {
             self.state.due = match (self.started(&frames), self.state.due) {
                 (false, _) => None,
                 (true, Some(at)) => Some(at),
-                (true, None) => (cx.now() / frames.period)
+                // A frame already under way at the start is not reported: X-H1
+                // 2.15 takes a second result for one continuous-high still as
+                // an error and stops saving.
+                (true, None) => cx
+                    .now()
+                    .div_ceil(frames.period)
                     .checked_add(1)
                     .and_then(|n| n.checked_mul(frames.period)),
             };
@@ -1401,13 +1585,23 @@ impl Device for Block {
                 {
                     return cx.fail(e);
                 }
+                if self.merge.is_some()
+                    && let Err(e) = self.run_merge(cx)
+                {
+                    return cx.fail(e);
+                }
                 self.state.jobs += 1;
                 if job.status.is_none() && job.stop.is_none() {
-                    // Pulse job: the start bit clears, the edge line pulses.
+                    // The 0xfffe0000 interrupt stays asserted until reset at 0xfff0a024.
                     self.clear_start(job.start);
                     cx.set_irq(job.irq, true);
-                    cx.set_irq(job.irq, false);
+                    if self.base != WINDOW_BASE || job.irq != crate::resets::WINDOW_IRQ {
+                        cx.set_irq(job.irq, false);
+                    }
                     return;
+                }
+                if self.base == INPUT_CONTROL_BASE {
+                    self.clear_start(job.start);
                 }
                 self.state.status |= job.status.map_or(1, |(_, mask)| mask);
                 cx.set_irq(job.irq, true);
@@ -1639,6 +1833,46 @@ mod tests {
     }
 
     #[test]
+    fn merge_decodes_the_stock_job_and_blends() {
+        // The stock two-frame ME register file, measured on the graph
+        // board (2026-12-13): mode pack 0x23 (count 2 in bits 6..4),
+        // inputs (0x80000000, 0x1770) and (0x82dca000, 0x1770), output
+        // (0x82dca000, 0x1770), dims (4000<<16)|6000, weights 0x80/0x80 in
+        // +0x54 (bits 9..0, 25..16), flags +0x90/+0x94 as written by submit.
+        let mut words = BTreeMap::new();
+        for (offset, value) in [
+            (MERGE_MODE, 0x23),
+            (0x10, 0x8000_0000),
+            (0x14, 0x1770),
+            (0x18, 0x82dc_a000),
+            (0x1c, 0x1770),
+            (MERGE_OUTPUT, 0x82dc_a000),
+            (0x40, 0x1770),
+            (MERGE_DIMS, 0x0fa0_1770),
+            (MERGE_WEIGHT, 0x800_080),
+        ] {
+            words.insert(offset, value);
+        }
+        let job = merge_decode(&words).expect("stock job decodes");
+        assert_eq!(job.count, 2);
+        assert_eq!(job.inputs[0], 0x8000_0000);
+        assert_eq!(job.inputs[1], 0x82dc_a000);
+        assert_eq!(job.output, 0x82dc_a000);
+        assert_eq!((job.width, job.height), (6000, 4000));
+        assert_eq!(job.weights, [0x80, 0x80]);
+        // The assumed blend: 0x80/0x80 averages, 0x100 is unity, sums saturate.
+        assert_eq!(merge_blend([0x80, 0x80], 10, 20), 15);
+        assert_eq!(merge_blend([0x80, 0x80], 0, 255), 128);
+        assert_eq!(merge_blend([0, 0x100], 10, 20), 20);
+        assert_eq!(merge_blend([0x100, 0], 10, 20), 10);
+        assert_eq!(merge_blend([0xab, 0x55], 30, 90), 50);
+        assert_eq!(merge_blend([0x100, 0x100], 200, 100), 255);
+        // One input is not a merge job.
+        words.insert(MERGE_MODE, 0x10);
+        assert!(merge_decode(&words).is_none());
+    }
+
+    #[test]
     fn started_blocks_finish_a_frame_each_period() {
         use fujimod_emulator_devices::test_host::advance;
         let frames = Frames {
@@ -1655,7 +1889,8 @@ mod tests {
         h.now = 3;
         write(&mut unit, &mut h, BASE + 0xc8, 1 << 28 | 1 << 24);
         assert_eq!(read(&mut unit, &mut h, BASE + 0xd8), 0);
-        assert_eq!(unit.next_deadline(3), Some(10));
+        // The frame under way at the start is not reported.
+        assert_eq!(unit.next_deadline(3), Some(20));
         // 0xc3abe8 sets bit 0 for each frame; bit 8 keeps reading the run state.
         write(&mut unit, &mut h, BASE + 0xd8, 0x101);
         assert_eq!(read(&mut unit, &mut h, BASE + 0xd8), 1);
@@ -1672,6 +1907,40 @@ mod tests {
             unit.restore(&serde_json::json!({ "words": [] , "due": 30 }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_reset_that_rewrites_the_control_word_starts_no_job() {
+        // X-T20 2.11: 0x1558e90 clears bit 28 of +0x00 and keeps the other
+        // bits; 0x1559450 starts the next job with bits 0 and 28.
+        use fujimod_emulator_devices::test_host::advance;
+        let base = 0xfffc_4000;
+        let job = Job {
+            start: (0, 1),
+            status: Some((0x3c, 1)),
+            stop: None,
+            irq: 132,
+            ticks: 100,
+        };
+        let mut unit = Block::new(base, 0x1000, vec![(0, 1 << 28), (0x3c, 1 << 20)], None)
+            .unwrap()
+            .with_job(job)
+            .unwrap();
+        let mut h = TestHost::new();
+        write(&mut unit, &mut h, base, 0x1280_0021);
+        advance(&mut unit, &mut h, 100);
+        assert_eq!(unit.state.jobs, 1);
+        write(&mut unit, &mut h, base + 0x3c, 1);
+        let word = read(&mut unit, &mut h, base) as u32;
+        assert_eq!(word & 1, 1);
+        write(&mut unit, &mut h, base, word & !(1 << 28));
+        assert_eq!(unit.state.due, None);
+        // A field write in between (0x1558ef0) reads the word back.
+        let word = read(&mut unit, &mut h, base) as u32;
+        write(&mut unit, &mut h, base, word | 2);
+        assert_eq!(unit.state.due, None);
+        write(&mut unit, &mut h, base, word | 1 << 28 | 1);
+        assert!(unit.state.due.is_some());
     }
 
     #[test]
@@ -2280,39 +2549,41 @@ mod tests {
         // RAW conversion's geometry: one stride less 128 pixels past its own
         // source; here less 4 pixels, so the output overlaps its input.
         const DESTINATION: usize = SOURCE + STRIDE - 8;
-        let mut h = TestHost::new();
-        let picture: Vec<u8> = (0..4 * STRIDE).map(|i| (i * 7 % 251) as u8).collect();
-        h.ram[SOURCE..SOURCE + picture.len()].copy_from_slice(&picture);
-        let mut engine = Block::new(BASE, 0x1000, vec![(0, 1)], None)
-            .unwrap()
-            .with_job(Job {
-                start: (DEVELOP_CONTROL, 1),
-                status: None,
-                stop: Some((0, 1)),
-                irq: 130,
-                ticks: 10,
-            })
-            .unwrap()
-            .with_work(Work::Develop { phase: (0, 0) })
-            .unwrap();
-        for (register, value) in [
-            (DEVELOP_SOURCE, SOURCE as u32),
-            (DEVELOP_SOURCE_STRIDE, STRIDE as u32 / 2),
-            // 4 lines of 11 pixels: 6 pairs, 24 bytes.
-            (DEVELOP_SIZE, (3 << 16) | 10),
-            (DEVELOP_MODE, DEVELOP_PICTURE_PASS),
-            (DEVELOP_DESTINATION, DESTINATION as u32),
-            (DEVELOP_DESTINATION_STRIDE, STRIDE as u32 / 2),
-        ] {
-            write(&mut engine, &mut h, BASE + register, value);
-        }
-        write(&mut engine, &mut h, BASE + DEVELOP_CONTROL, 1);
-        advance(&mut engine, &mut h, 10);
-        assert_eq!(engine.state.status, 1);
-        for y in 0..4 {
-            let at = DESTINATION + y * STRIDE;
-            let from = (y + 1).min(3) * STRIDE;
-            assert_eq!(h.ram[at..at + 24], picture[from..from + 24], "line {y}");
+        for mode in DEVELOP_PICTURE_PASSES {
+            let mut h = TestHost::new();
+            let picture: Vec<u8> = (0..4 * STRIDE).map(|i| (i * 7 % 251) as u8).collect();
+            h.ram[SOURCE..SOURCE + picture.len()].copy_from_slice(&picture);
+            let mut engine = Block::new(BASE, 0x1000, vec![(0, 1)], None)
+                .unwrap()
+                .with_job(Job {
+                    start: (DEVELOP_CONTROL, 1),
+                    status: None,
+                    stop: Some((0, 1)),
+                    irq: 130,
+                    ticks: 10,
+                })
+                .unwrap()
+                .with_work(Work::Develop { phase: (0, 0) })
+                .unwrap();
+            for (register, value) in [
+                (DEVELOP_SOURCE, SOURCE as u32),
+                (DEVELOP_SOURCE_STRIDE, STRIDE as u32 / 2),
+                // 4 lines of 11 pixels: 6 pairs, 24 bytes.
+                (DEVELOP_SIZE, (3 << 16) | 10),
+                (DEVELOP_MODE, mode),
+                (DEVELOP_DESTINATION, DESTINATION as u32),
+                (DEVELOP_DESTINATION_STRIDE, STRIDE as u32 / 2),
+            ] {
+                write(&mut engine, &mut h, BASE + register, value);
+            }
+            write(&mut engine, &mut h, BASE + DEVELOP_CONTROL, 1);
+            advance(&mut engine, &mut h, 10);
+            assert_eq!(engine.state.status, 1);
+            for y in 0..4 {
+                let at = DESTINATION + y * STRIDE;
+                let from = (y + 1).min(3) * STRIDE;
+                assert_eq!(h.ram[at..at + 24], picture[from..from + 24], "line {y}");
+            }
         }
     }
 
@@ -2710,6 +2981,66 @@ mod tests {
         assert_eq!(engine.state.jobs, 1);
         assert_eq!(engine.state.status, 0);
         assert_eq!(engine.next_deadline(10), None);
+    }
+
+    #[test]
+    fn window_completion_is_held_until_its_active_low_reset() {
+        use crate::resets::{Gates, WINDOW_IRQ};
+        use fujimod_emulator_devices::test_host::advance;
+        let mut gates = Gates::new(0xfff0_a000).unwrap();
+        let mut block = Block::new(WINDOW_BASE, 32, vec![(0, 1 << 16)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (0, 1),
+                status: None,
+                stop: None,
+                irq: WINDOW_IRQ,
+                ticks: 10,
+            })
+            .unwrap();
+        let mut h = TestHost::new();
+        for cycle in 1..=2 {
+            write(&mut gates, &mut h, 0xfff0_a024, 1 << 12);
+            write(&mut block, &mut h, WINDOW_BASE, 1);
+            advance(&mut block, &mut h, cycle * 10);
+            assert_eq!(read(&mut block, &mut h, WINDOW_BASE), 1 << 16);
+            write(&mut gates, &mut h, 0xfff0_a024, (1 << 12) | 1);
+            assert!(h.levels[&(0, WINDOW_IRQ)]);
+            write(&mut gates, &mut h, 0xfff0_a024, 1);
+            assert!(!h.levels[&(0, WINDOW_IRQ)]);
+            assert_eq!(block.state.jobs, cycle);
+        }
+    }
+
+    #[test]
+    fn input_completion_keeps_enable_but_does_not_retrigger_on_disable() {
+        use fujimod_emulator_devices::test_host::advance;
+        let base = INPUT_CONTROL_BASE;
+        let mut block = Block::new(base, 0x134, vec![(0, 1)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (4, 1),
+                status: Some((0x108, 1)),
+                stop: None,
+                irq: 123,
+                ticks: 10,
+            })
+            .unwrap();
+        let mut h = TestHost::new();
+        for cycle in 1..=2 {
+            write(&mut block, &mut h, base + 4, 0x10000);
+            assert_eq!(block.next_deadline(h.now), None);
+            write(&mut block, &mut h, base + 4, 0x10001);
+            advance(&mut block, &mut h, cycle * 10);
+            assert_eq!(read(&mut block, &mut h, base + 0x108), 1);
+            write(&mut block, &mut h, base + 0x108, 1);
+            assert_eq!(read(&mut block, &mut h, base + 0x108), 0);
+            let control = read(&mut block, &mut h, base + 4);
+            assert_eq!(control, 0x10000);
+            write(&mut block, &mut h, base + 4, control as u32 & !0x10000);
+            assert_eq!(block.next_deadline(h.now), None);
+            assert_eq!(block.state.jobs, cycle);
+        }
     }
 
     #[test]

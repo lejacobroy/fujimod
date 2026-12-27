@@ -267,6 +267,13 @@ pub fn encoder(
     nodes: &Nodes,
     calibration: Option<&dyn Calibration>,
 ) -> Result<Option<contact_driver::Interface>, String> {
+    if let Some(node) = nodes.rotary_nodes.get(&row.id) {
+        return Ok(Some(contact_driver::Interface::Rotary {
+            id: row.id.clone(),
+            node: node.clone(),
+            edges_per_step: 1,
+        }));
+    }
     let mut sources: Vec<&Wire> = Vec::new();
     for action in ["decrease", "increase"] {
         let Some(keys) = row.action(action) else {
@@ -473,6 +480,17 @@ pub fn touch(
         ..
     }) = &row.interface
     else {
+        if row.id == "touchscreen"
+            && let [(node, width, height)] = nodes.touch_panels.as_slice()
+        {
+            return Ok(Some(contact_driver::Interface::Touch {
+                id: row.id.clone(),
+                node: node.clone(),
+                width: *width,
+                height: *height,
+                offsets: [0, 0],
+            }));
+        }
         return Ok(None);
     };
     let matching: Vec<&Value> = nodes

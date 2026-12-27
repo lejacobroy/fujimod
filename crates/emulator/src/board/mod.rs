@@ -83,6 +83,7 @@ use fujimod_emulator_cpu::{
     Access, Cpu, ExecutionPolicy, Exit, Hook, HookId, HookRange, Interrupt, Mmio, Model, Register,
     Run, arm64,
 };
+use fujimod_emulator_devices::graphics::scanout::ScanoutDemand;
 use fujimod_emulator_devices::{Host, Record};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -304,6 +305,7 @@ struct State {
     // Host run boundary, not a device deadline or persistent modeled state.
     clock_limit: Option<u64>,
     power_off: bool,
+    xip_epochs: Vec<(usize, u64)>,
     memory: Rc<memory::Memory>,
     bus: Bus,
     domain: Option<domain::Service>,
@@ -336,6 +338,9 @@ struct State {
     irq_observations: Option<(usize, Vec<Value>)>,
     console: Vec<String>,
     frames: std::collections::BTreeMap<usize, fujimod_emulator_devices::graphics::scanout::Frame>,
+    /// Host picture demand shared with every host a device runs under. Host
+    /// only: no checkpoint, fingerprint or keyframe holds it.
+    scanout_demand: ScanoutDemand,
     run_timing: run_report::Timing,
     outputs: std::collections::BTreeMap<usize, Value>,
     mprofile: Vec<Option<mprofile::ProfileSlot>>,
@@ -372,6 +377,8 @@ struct State {
     polls: poll_loops::Polls,
     // Host-only: AArch64 processors held in a proven RAM spin.
     spins: spin_wait::Spins,
+    // Host-only: `Board::mmio_callback_counts`.
+    mmio_callback_counts: Rc<RefCell<Vec<u64>>>,
     // Host-only: lets an instruction observer skip interrupt bookkeeping
     // that provably has nothing to do.
     settled: Settled,
@@ -663,15 +670,14 @@ pub struct Board {
     mmio: Vec<(usize, u64, usize, u64)>,
     /// Atomic fast-read descriptors installed directly on Cortex-M4 MMIO maps.
     m4_engine_reads: Vec<fujimod_emulator_cpu::FastMmioRead>,
+    /// Per processor: see `mmio_trap_callback_counts`.
     mmio_callback_counts: Rc<RefCell<Vec<u64>>>,
     parallel_window_ticks: Option<windows::WindowTicks>,
     #[cfg(not(target_os = "emscripten"))]
     window_services: std::sync::Arc<parallel_bus::WindowServices>,
     interactive_windows: Cell<u64>,
     interactive_host_duration_ns: Cell<u128>,
-    /// Per processor: ordered slices outside interactive windows and the
-    /// host time from preparing each to its end.
-    ordered_slices: RefCell<Vec<(u64, u128)>>,
+    ordered_slices: RefCell<Vec<observation::OrderedSlices>>,
     next_core: Cell<usize>,
     slice_left: Cell<usize>,
     quantum: Cell<Option<usize>>,
@@ -686,6 +692,9 @@ pub struct Board {
     /// An isolated caller session is open: its store hook must see every
     /// guest store, so exclusives stay in the engine.
     isolated_caller: Cell<bool>,
+    /// Host picture demand, shared with the device domain thread and the
+    /// parallel windows. Host only: excluded from modeled state.
+    scanout_demand: ScanoutDemand,
     // Host run control and its outcome; excluded from modeled state.
     idle_stop: Cell<bool>,
     idle_stopped: Cell<bool>,
@@ -844,8 +853,16 @@ impl Board {
             .share();
         state.mprofile[core] = Some(owner_profile);
         let ram = domain::worker::SharedRam::view(&self.physical_memory, state.exclusive.clone());
+        let scanout_demand = self.scanout_demand.clone();
         drop(state);
-        let worker = domain::worker::WorkerDomain::new(*domain, ram, &windows, at, Some(profile));
+        let worker = domain::worker::WorkerDomain::new(
+            *domain,
+            ram,
+            &windows,
+            at,
+            Some(profile),
+            scanout_demand,
+        );
         self.cpus[core].set_domain_anchor(Some(fujimod_emulator_cpu::domain::DomainAnchor {
             clock: at,
             entries,
@@ -1103,6 +1120,7 @@ impl Board {
         let continuation =
             std::sync::Arc::new(std::sync::Mutex::new(continuation::Stops::default()));
         let host_pause = Rc::new(Cell::new(false));
+        let scanout_demand = ScanoutDemand::default();
         let state = Rc::new(RefCell::new(State {
             continuation,
             host_pause: host_pause.clone(),
@@ -1111,6 +1129,7 @@ impl Board {
             host_scene: None,
             clock_limit: None,
             power_off: false,
+            xip_epochs: Vec::new(),
             memory: memory.clone(),
             bus,
             domain: None,
@@ -1139,6 +1158,7 @@ impl Board {
             irq_observations: None,
             console: vec![],
             frames: Default::default(),
+            scanout_demand: scanout_demand.clone(),
             run_timing: Default::default(),
             outputs: Default::default(),
             mprofile: (0..n).map(|_| None).collect(),
@@ -1160,6 +1180,7 @@ impl Board {
             run_entries: vec![0; n],
             polls: poll_loops::Polls::new(n),
             spins: spin_wait::Spins::new(n),
+            mmio_callback_counts: mmio_callback_counts.clone(),
             settled: Settled::new(),
             active_slice: None,
             parallel: None,
@@ -1181,6 +1202,7 @@ impl Board {
             guest_profile_active: Cell::new(false),
             isolated_core: Cell::new(None),
             isolated_caller: Cell::new(false),
+            scanout_demand: scanout_demand.clone(),
             idle_stop: Cell::new(false),
             idle_stopped: Cell::new(false),
             continuation: None,
@@ -1216,9 +1238,11 @@ impl Board {
             mmio_callback_counts,
             parallel_window_ticks,
             #[cfg(not(target_os = "emscripten"))]
-            window_services: Default::default(),
+            window_services: std::sync::Arc::new(parallel_bus::WindowServices::with_demand(
+                scanout_demand.clone(),
+            )),
             interactive_windows: Cell::new(0),
-            ordered_slices: RefCell::new(vec![(0, 0); n]),
+            ordered_slices: RefCell::new(vec![Default::default(); n]),
             interactive_host_duration_ns: Cell::new(0),
             next_core: Cell::new(0),
             slice_left: Cell::new(0),
@@ -1355,7 +1379,11 @@ impl Board {
         let state = self.state.borrow();
         state.instructions == state.epoch_instructions
     }
-    /// Serviced board MMIO callbacks, indexed by processor.
+    /// Device accesses the board serviced, indexed by processor. A read that
+    /// a shortcut left out (a poll loop fast-forward, a processor held in a
+    /// poll, a projected read) counts as serviced, so the number does not
+    /// depend on the shortcuts taken. `register_access_snapshot` counts only
+    /// the accesses that were made.
     pub fn mmio_trap_callback_counts(&self) -> Vec<u64> {
         self.mmio_callback_counts.borrow().clone()
     }
@@ -2239,12 +2267,14 @@ impl Board {
             for (cpu, profile) in self.cpus.iter().zip(&state.armv7a) {
                 if profile.is_some() {
                     cpu.select_armv7a_affinity_policy(state.execution_policy)?;
-                    // Exact runs perform exclusives against the board monitor;
-                    // concurrent windows keep the engine's atomic exclusives,
-                    // and so does an isolated caller, whose store hook must
-                    // see (and guard) every guest store, STREX included.
+                    // Exact runs and serialized Interactive runs (without parallel
+                    // windows) perform exclusives and framework instructions against
+                    // the board monitor; concurrent windows keep the engine's atomic
+                    // exclusives, and an isolated caller's store hook must see every
+                    // guest store, STREX included.
                     cpu.set_armv7a_owner_exclusives(
-                        state.execution_policy == ExecutionPolicy::Exact
+                        (state.execution_policy == ExecutionPolicy::Exact
+                            || self.parallel_window_ticks.is_none())
                             && !self.isolated_caller.get(),
                     )?;
                 }
@@ -2286,22 +2316,25 @@ impl Board {
                     next_progress = instructions.saturating_add(100_000);
                 }
             }
-            self.refresh_execute_in_place()?;
-            let mut s = self.state.borrow_mut();
-            s.apply_memory(&self.cpus)?;
-            s.relay_domain_links(&self.cpus)?;
-            s.refresh_processors()?;
-            s.park();
-            s.due(&self.cpus)?;
-            s.push_pins(&self.cpus)?;
-            s.refresh_domain_proxy()?;
-            if s.timeline
-                .next_event()
-                .is_some_and(|event| event.at <= s.timeline.now())
             {
+                let mut s = self.state.borrow_mut();
+                s.apply_memory(&self.cpus)?;
+                s.relay_domain_links(&self.cpus)?;
+                s.refresh_processors()?;
+                s.park();
                 s.due(&self.cpus)?;
                 s.push_pins(&self.cpus)?;
+                s.refresh_domain_proxy()?;
+                if s.timeline
+                    .next_event()
+                    .is_some_and(|event| event.at <= s.timeline.now())
+                {
+                    s.due(&self.cpus)?;
+                    s.push_pins(&self.cpus)?;
+                }
             }
+            self.refresh_execute_in_place()?;
+            let mut s = self.state.borrow_mut();
             // Clock inputs advance with each processor's own execution and
             // idle time, including for parked peers. Host counter inspection
             // never drives an update.
@@ -2562,7 +2595,8 @@ impl Board {
                     continue;
                 }
             };
-            let slice_started = std::time::Instant::now();
+            let timed = self.ordered_slices.borrow()[core].measures_next();
+            let slice_started = timed.then(std::time::Instant::now);
             s.accounted[core] = 0;
             if self.cpus[core].model() == fujimod_emulator_cpu::Model::CortexM4
                 && s.mprofile[core].is_none()
@@ -2631,9 +2665,11 @@ impl Board {
             let cpu = &self.cpus[core];
             // The exact budget ends at the first device/DMA/processor event
             // or runnable-peer turn; those boundaries end the stable window.
+            // Serialized Interactive slices also run one processor at a time
+            // (`parallel.is_none()`), so no peer can mutate RAM during the slice.
             let stable = {
                 let state = self.state.borrow();
-                state.loop_window()
+                (state.loop_window() || (state.parallel.is_none() && state.bus.loop_window()))
                     && state.entry_points[core].is_empty()
                     && !state.memory.watching_writes()
             };
@@ -2642,7 +2678,8 @@ impl Board {
             // core that took a lock run on for the rest of its quantum and change
             // shared state again before peers observe the state the lock guards.
             // Interactive runs hand the turn to the next runnable core when a run
-            // ends early; exact runs keep their fixed slice boundaries.
+            // ends early; exact runs keep their fixed slice boundaries, except
+            // that an SEV that wakes a peer ends the slice.
             let interactive = self.state.borrow().execution_policy == ExecutionPolicy::Interactive;
             cpu.set_exclusive_store_yield(peer && interactive)?;
             if cpu.supports_projected_device_reads() {
@@ -2863,7 +2900,12 @@ impl Board {
                 }
             })?;
             s.apply_memory(&self.cpus)?;
+            let asleep = s.waiting_event.iter().filter(|&&waits| waits).count();
             s.finish_exit(&**cpu, core, pc, exit)?;
+            // An SEV that woke a peer from WFE ends this slice. The peer may
+            // wait for the lock this core just released, and must run before
+            // this core can take it again.
+            let woke = s.waiting_event.iter().filter(|&&waits| waits).count() < asleep;
             let entered = s.instructions[core]
                 .checked_sub(entered)
                 .ok_or("processor entry count moved backward")?;
@@ -2884,11 +2926,10 @@ impl Board {
             self.slice_left
                 .set(slice.room(s.instructions[core]) as usize);
             if let Some(row) = self.ordered_slices.borrow_mut().get_mut(core) {
-                row.0 += 1;
-                row.1 += slice_started.elapsed().as_nanos();
+                row.completed(slice_started.map(|started| started.elapsed()));
             }
             completed_slice = None;
-            if self.slice_left.get() == 0 || s.waiting[core] || !s.released[core] {
+            if self.slice_left.get() == 0 || woke || s.waiting[core] || !s.released[core] {
                 completed_slice = Some(core);
                 self.next_core.set((core + 1) % n);
                 self.slice_left.set(0);
@@ -3022,14 +3063,21 @@ impl Board {
     /// a callback and whose limit a callback can lower, and nothing else
     /// that observes the processor's instructions or stores.
     fn sync_poll_loops(&self, core: usize, entered: u64, budget: u64) {
-        let cpu = &self.cpus[core];
-        let features = cpu.features();
+        let active = matches!(
+            self.cpus[core].model(),
+            fujimod_emulator_cpu::Model::ArmV8A | fujimod_emulator_cpu::Model::CortexA7
+        ) && self.may_skip_polls(core);
         let mut s = self.state.borrow_mut();
-        let active = self.poll_loops.get()
-            && matches!(
-                cpu.model(),
-                fujimod_emulator_cpu::Model::ArmV8A | fujimod_emulator_cpu::Model::CortexA7
-            )
+        s.polls.active[core] = active;
+        s.polls.last[core] = None;
+        s.polls.run_end[core] = entered.saturating_add(budget);
+    }
+    /// Whether a run of this processor in an ordered slice may fast-forward
+    /// poll loops (`sync_poll_loops`).
+    fn may_skip_polls(&self, core: usize) -> bool {
+        let features = self.cpus[core].features();
+        let s = self.state.borrow();
+        self.poll_loops.get()
             && features.instruction_progress
             && features.tighten_instruction_limit
             && s.parallel.is_none()
@@ -3039,10 +3087,7 @@ impl Board {
             && self.discovery_stub_contexts.is_empty()
             && self.isolated_core.get().is_none()
             && self.read_set.try_borrow().is_ok_and(|r| r.is_none())
-            && !self.continuation.as_ref().is_some_and(|watch| watch.active);
-        s.polls.active[core] = active;
-        s.polls.last[core] = None;
-        s.polls.run_end[core] = entered.saturating_add(budget);
+            && !self.continuation.as_ref().is_some_and(|watch| watch.active)
     }
     /// Allow or forbid the fast-forward of poll loops (`mprofile_blocks::Poll`,
     /// `poll_loops`).
@@ -3308,6 +3353,16 @@ impl Board {
         let s = self.state.borrow();
         self.track_all_devices(&s.bus);
         json!(s.outputs)
+    }
+    /// Ask the display outputs for their next presented frame. Host only: no
+    /// checkpoint or fingerprint holds the request.
+    pub fn request_scanouts(&self) {
+        self.scanout_demand.request_any();
+    }
+    /// Capture every presented frame from now on, for a host that reads
+    /// `display_frames` or `take_frames` without asking first. Host only.
+    pub fn capture_every_scanout(&self) {
+        self.scanout_demand.request_every();
     }
     /// Observe the latest scanouts without draining the board's output queue.
     pub fn display_frames(&self) -> Vec<fujimod_emulator_devices::graphics::scanout::Frame> {
@@ -4038,8 +4093,7 @@ impl State {
     /// waits in WFE and no window shares events, so a run's SEVs may complete
     /// in the engine and be latched when it returns.
     fn send_event_is_quiet(&self) -> bool {
-        self.execution_policy == ExecutionPolicy::Exact
-            && self.parallel.is_none()
+        self.parallel.is_none()
             && self.window_events.is_none()
             && !self.waiting_event.contains(&true)
     }
@@ -4345,6 +4399,7 @@ impl State {
             irq_observations,
             console,
             frames,
+            scanout_demand,
             run_timing,
             outputs,
             mprofile,
@@ -4388,6 +4443,7 @@ impl State {
             irq_observations,
             console,
             frames,
+            scanout_demand: &*scanout_demand,
             run_timing,
             outputs,
             mprofile,
@@ -4777,8 +4833,7 @@ impl State {
         Ok(())
     }
     fn device_read_anchor(&self, core: usize) -> Option<fujimod_emulator_cpu::DeviceReadAnchor> {
-        if self.execution_policy != ExecutionPolicy::Exact
-            || self.parallel.is_some()
+        if self.parallel.is_some()
             || self.timeline.lags()[core] != 0
             || self.aprofile[core].is_some()
             || self.mprofile[core].is_some()
@@ -4814,7 +4869,8 @@ impl State {
         self.settle_block(core, None)?;
         let poll = self.blocks[core]
             .as_mut()
-            .and_then(|blocks| blocks.poll.take());
+            .and_then(|blocks| blocks.poll.take())
+            .or(self.polls.thumb[core].take());
         let poll64 = self.polls.last[core].take();
         self.sync(&*cpus[core], core)?;
         self.timeline.synchronize(core)?;
@@ -4849,6 +4905,7 @@ impl State {
         }
         self.tighten(&*cpus[core], core)?;
         self.stop_for_exception(&*cpus[core], core)?;
+        self.stop_for_stale_xip(&*cpus[core])?;
         if cpus[core].supports_projected_device_reads() {
             cpus[core].set_device_read_anchor(self.device_read_anchor(core));
         }
@@ -4896,6 +4953,7 @@ impl State {
         self.push_pins(cpus)?;
         self.settle_after_pin_push(core)?;
         self.tighten(&*cpus[core], core)?;
+        self.stop_for_stale_xip(&*cpus[core])?;
         Ok(result)
     }
 
@@ -4907,6 +4965,25 @@ impl State {
             && let Some(entered) = cpu.instruction_progress()
         {
             cpu.tighten_instruction_limit(entered)?;
+        }
+        Ok(())
+    }
+    /// After a device access: an execute-in-place device whose epoch moved
+    /// must return its mapped copies to the device before the next instruction
+    /// reads or fetches from them.
+    fn stop_for_stale_xip(&self, cpu: &dyn Cpu) -> Result<(), String> {
+        if self
+            .xip_epochs
+            .iter()
+            .any(|&(device, epoch)| self.bus.execute_in_place_epoch(device) != Some(epoch))
+        {
+            if cpu.features().tighten_instruction_limit
+                && let Some(entered) = cpu.instruction_progress()
+            {
+                cpu.tighten_instruction_limit(entered)?;
+            } else {
+                cpu.stop()?;
+            }
         }
         Ok(())
     }
@@ -4945,6 +5022,28 @@ impl State {
             Some(domain) if domain.owns(address, size) => domain.poll_stable(address, size),
             _ => self.bus.poll_stable(address, size),
         }
+    }
+    /// The value a read of this register returns now and the first tick at
+    /// which it may differ (`Bus::settled_read`), for a device on the board's
+    /// own bus.
+    fn settled_read(&self, address: u64, size: u8) -> Option<(u64, u64)> {
+        if self
+            .domain
+            .as_ref()
+            .is_some_and(|domain| domain.owns(address, size))
+        {
+            return None;
+        }
+        self.bus.settled_read(address, size, self.timeline.now())
+    }
+    /// The tick before which reads that repeat `value` may be left out, or
+    /// None when they may not be.
+    fn poll_until(&self, address: u64, size: u8, value: u64) -> Option<u64> {
+        if self.poll_stable(address, size) {
+            return Some(u64::MAX);
+        }
+        self.settled_read(address, size)
+            .and_then(|(now, before)| (now == value).then_some(before))
     }
     /// Account reads a poll-loop fast-forward left out on the owning bus.
     fn left_out_reads(&mut self, address: u64, size: u8, count: u64) {
@@ -4992,7 +5091,8 @@ impl State {
         // read coming round again (`poll_round`).
         let poll = self.blocks[core]
             .as_mut()
-            .and_then(|blocks| blocks.poll.take());
+            .and_then(|blocks| blocks.poll.take())
+            .or(self.polls.thumb[core].take());
         let poll64 = self.polls.last[core].take();
         self.sync(&*cpus[core], core)?;
         self.sync_threaded_domain(cpus, core)?;
@@ -5035,6 +5135,9 @@ impl State {
         }
         self.memory_access = value.is_some();
         self.timeline.synchronize(core)?;
+        if let Some(epoch) = self.parallel.as_mut() {
+            epoch.synchronize(core);
+        }
         let use_publication = value.is_none()
             && !binding.published_reads.is_empty()
             && self.execution_policy == ExecutionPolicy::Interactive
@@ -5098,6 +5201,7 @@ impl State {
         }
         self.tighten(&*cpus[core], core)?;
         self.stop_for_exception(&*cpus[core], core)?;
+        self.stop_for_stale_xip(&*cpus[core])?;
         if cpus[core].supports_projected_device_reads() {
             cpus[core].set_device_read_anchor(self.device_read_anchor(core));
         }
@@ -5120,7 +5224,7 @@ impl State {
         value: u64,
         last: Option<poll_loops::Poll>,
     ) -> Result<(), String> {
-        if !self.polls.active[core] || self.error.is_some() {
+        if !self.polls.active[core] || self.mprofile[core].is_some() || self.error.is_some() {
             return Ok(());
         }
         let instructions = self.instructions[core];
@@ -5131,7 +5235,7 @@ impl State {
             size,
             stable: match last {
                 Some(last) => last.stable,
-                None => self.poll_stable(address, size),
+                None => self.poll_until(address, size, value).is_some(),
             },
             value,
             instructions,
@@ -5214,9 +5318,13 @@ impl State {
                 };
                 // One entry less than the run may still begin: a read left
                 // out must end before the next deadline (see `poll_round`).
-                let rounds = if pure {
+                let until = pure
+                    .then(|| self.poll_until(address, size, value))
+                    .flatten();
+                let rounds = if let Some(until) = until {
+                    let until = until.min(self.clock_limit.unwrap_or(u64::MAX));
                     self.timeline
-                        .processor_budget(core, self.scheduler_room(core), self.clock_limit)?
+                        .processor_budget(core, self.scheduler_room(core), Some(until))?
                         .min(self.polls.run_end[core].saturating_sub(instructions))
                         .saturating_sub(1)
                         / steps
@@ -5240,9 +5348,9 @@ impl State {
         self.polls.last[core] = Some(poll);
         Ok(())
     }
-    /// After a device read of an M-profile processor in block execution:
-    /// recognise a poll loop that came round unchanged and account the rounds
-    /// that must follow, up to the next device event, the peer's turn or the
+    /// After a device read of an M-profile processor in block execution or a
+    /// native batch (`polls.active`): recognise a poll loop that came round
+    /// unchanged and account the rounds that must follow, up to the next device event, the peer's turn or the
     /// end of the run (`mprofile_blocks::Poll`). Their reads are left out;
     /// the processor then executes the rest of the last round itself.
     #[allow(clippy::too_many_arguments)]
@@ -5256,11 +5364,11 @@ impl State {
         value: u64,
         last: Option<mprofile_blocks::Poll>,
     ) -> Result<(), String> {
-        if !self.blocks[core]
+        let batch = self.polls.active[core] && self.mprofile[core].is_some();
+        let blocks = self.blocks[core]
             .as_ref()
-            .is_some_and(|blocks| blocks.active && blocks.poll_enabled)
-            || self.error.is_some()
-        {
+            .is_some_and(|blocks| blocks.active && blocks.poll_enabled);
+        if !(batch || blocks) || self.error.is_some() {
             return Ok(());
         }
         let instructions = self.instructions[core];
@@ -5290,11 +5398,18 @@ impl State {
             (Some(last), Some(period))
                 if last.value == value
                     && last.instructions.checked_add(period) == Some(instructions)
-                    && self.settled.armed
-                    && self.settled.idle == Some(core) =>
+                    && if batch {
+                        !self.mprofile[core]
+                            .as_ref()
+                            .is_some_and(|p| p.lock().pending())
+                    } else {
+                        self.settled.armed && self.settled.idle == Some(core)
+                    } =>
             {
                 Some((last.registers, period))
             }
+            // A batch compares from the first read on: its polls are short.
+            (None, Some(period)) if batch => Some((None, period)),
             _ => None,
         };
         if let Some((before, period)) = round {
@@ -5316,8 +5431,16 @@ impl State {
                 // its entry is accounted, so a read left out must also end
                 // before that deadline: at the deadline itself the device
                 // event comes first and the read could return a new value.
-                let until = self.clock_limit.unwrap_or(u64::MAX).min(self.settled.until);
-                let room = self.blocks[core].as_ref().map_or(0, |blocks| blocks.room);
+                // A batch's budget is bounded that way when it is admitted;
+                // `run_end` is where it ends.
+                let (until, room) = if batch {
+                    let end = self.polls.run_end[core];
+                    (u64::MAX, end.saturating_sub(instructions))
+                } else {
+                    let room = self.blocks[core].as_ref().map_or(0, |blocks| blocks.room);
+                    (self.settled.until, room)
+                };
+                let until = self.clock_limit.unwrap_or(u64::MAX).min(until);
                 let rounds = room
                     .min(
                         self.timeline
@@ -5334,16 +5457,26 @@ impl State {
                         .ok_or("instruction counter overflow")?;
                     poll.instructions = self.instructions[core];
                     self.left_out_reads(address, size, rounds);
-                    let blocks = self.blocks[core].as_mut().unwrap();
-                    blocks.room -= entries;
-                    blocks.admitted += entries;
-                    blocks.skipped_reads += rounds;
-                    blocks.poll_skips += 1;
-                    blocks.poll_reads += rounds;
+                    if batch {
+                        self.polls.skipped_reads += rounds;
+                        self.polls.skips[core] += 1;
+                        self.polls.reads[core] += rounds;
+                    } else {
+                        let blocks = self.blocks[core].as_mut().unwrap();
+                        blocks.room -= entries;
+                        blocks.admitted += entries;
+                        blocks.skipped_reads += rounds;
+                        blocks.poll_skips += 1;
+                        blocks.poll_reads += rounds;
+                    }
                 }
             }
         }
-        self.blocks[core].as_mut().unwrap().poll = Some(poll);
+        if batch {
+            self.polls.thumb[core] = Some(poll);
+        } else {
+            self.blocks[core].as_mut().unwrap().poll = Some(poll);
+        }
         Ok(())
     }
     /// Called after processor deadlines have been refreshed and pins pushed.
@@ -5476,6 +5609,7 @@ struct Services<'a> {
         usize,
         fujimod_emulator_devices::graphics::scanout::Frame,
     >,
+    scanout_demand: &'a ScanoutDemand,
     run_timing: &'a mut run_report::Timing,
     outputs: &'a mut std::collections::BTreeMap<usize, Value>,
     mprofile: &'a mut [Option<mprofile::ProfileSlot>],
@@ -5818,6 +5952,12 @@ impl Host for Services<'_> {
         self.run_timing.first_frame(self.now());
         self.frames.insert(frame.output, frame);
         Ok(())
+    }
+    fn scanout_requested(&self, output: usize) -> bool {
+        self.scanout_demand.requested(output)
+    }
+    fn clear_scanout_request(&mut self, output: usize) {
+        self.scanout_demand.clear(output);
     }
     fn output_status(&mut self, output: usize, state: Value) -> Result<(), String> {
         // An output that stops scanning no longer shows its last frame.

@@ -7,7 +7,7 @@ use std::any::Any;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 pub mod a32_round;
 pub mod a64_round;
@@ -140,9 +140,9 @@ struct WakeupState {
     published: std::sync::atomic::AtomicU64,
     waiters: std::sync::atomic::AtomicUsize,
     #[cfg(not(target_os = "windows"))]
-    gate: Mutex<()>,
+    gate: std::sync::Mutex<()>,
     #[cfg(not(target_os = "windows"))]
-    changed: Condvar,
+    changed: std::sync::Condvar,
 }
 #[cfg(target_os = "windows")]
 #[link(name = "winmm")]
@@ -616,6 +616,10 @@ impl InterruptPins {
     pub fn levels(&self) -> (bool, bool) {
         let bits = self.levels.load(Ordering::Acquire);
         (bits & 1 != 0, bits & 2 != 0)
+    }
+
+    pub fn levels_ptr(&self) -> *const AtomicU32 {
+        &self.levels
     }
 
     pub fn publish(&self, irq: bool, fiq: bool) {
@@ -1309,6 +1313,17 @@ pub trait Cpu {
     /// Supply the same reservation owner and monitor used by the ordered board.
     /// Engines that adopt this domain must observe every conflicting guest store.
     fn set_armv7a_exclusive_context(&self, _monitors: exclusive::Shared, _owner: exclusive::Owner) {
+    }
+    /// Check a data access against the MPU of a processor that has one in
+    /// place of ARMv7-A page tables, at the current mode. The inner error is
+    /// the PMSAv7 fault status; `None` means the processor has no MPU.
+    fn mpu_check(
+        &self,
+        _address: u64,
+        _bytes: usize,
+        _access: Access,
+    ) -> Result<Option<Result<(), u32>>, String> {
+        Ok(None)
     }
     /// Answer CBAR reads (`armv7a::cbar_read`) with the wired peripheral
     /// base in the engine instead of stopping before them. Returns whether

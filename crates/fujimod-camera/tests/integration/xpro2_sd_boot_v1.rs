@@ -159,6 +159,9 @@ fn the_sd_boot_v1_card_starts_the_stock_firmware_to_rec() {
         .flat_map(|at| [(*at, true), (*at + HOLD, false)])
         .collect();
     edges.reverse();
+    // The displays publish frames only for a host that asks.
+    let boot::application::Board::Shared(session) = &started.board;
+    session.board.capture_every_scanout();
     let (_, begin) = started.progress();
     let report = started
         .run_with(None, Some(RUN), |camera| {
